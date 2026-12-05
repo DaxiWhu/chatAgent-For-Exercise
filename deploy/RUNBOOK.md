@@ -1260,6 +1260,9 @@ curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_task_outcome_total'
 开着时才可能有序列，所以它们的静默有两种含义（"没出问题" / "根本没开闸"），这一条专门
 负责把后一种喊出来。
 
+应当写成什么样：照抄 `deploy/app/production.env`（三项都给了建议值，且被
+`tests/test_agent_guardaudit.py` 用同一份判据验过）。
+
 ```bash
 # 实际生效的值（没写 / 0 / 写错值 都算没落闸）
 docker compose --env-file .env -f deploy/app/docker-compose.yml exec app-stable \

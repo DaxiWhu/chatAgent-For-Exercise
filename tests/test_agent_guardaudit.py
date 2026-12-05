@@ -133,3 +133,58 @@ def test_metric_labels_are_unique_and_are_documented_in_the_config_table():
     text = doc.read_text(encoding="utf-8")
     for name, _label, _why, _kind in guardaudit.SWITCHES:
         assert name in text, f"{name} 没写进 PRODUCTION_CONFIG.md 的闸门表"
+
+def test_the_production_template_actually_arms_all_three(clean_env):
+    """生产模板里的值必须真的算"落闸" —— 用同一份判据验，不是肉眼看着像。
+
+    为什么值得一条守卫：模板的价值全在"抄过去就对了"。它一旦写成
+    ``AGENT_RUN_TOKEN_BUDGET=200k``（写错值）或 ``AGENT_MULTISTEP_GUARD=0``，
+    抄过去的人得到的是**看起来配了**的一份环境，而闸门一道没开 —— 这正是这个
+    模块存在的理由，模板自己不该成为它的反例。
+
+    ⚠️ 用 ``guardaudit._off`` 验而不是 ``"1" in line``：判据只有一份，
+    模板与运行时的口径必须同源，否则守卫会替一个错的判据背书。
+    """
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "deploy" / "app" / "production.env"
+    assert path.is_file(), "生产模板不见了：deploy/app/production.env"
+
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, _sep, value = line.partition("=")
+        values[name.strip()] = value.strip()
+
+    for name, _label, _why, kind in guardaudit.SWITCHES:
+        assert name in values, f"生产模板里没有 {name}"
+        clean_env.setenv(name, values[name])
+        assert not guardaudit._off(name, kind), (
+            f"生产模板把 {name} 写成 {values[name]!r}，按本模块的判据仍算没落闸"
+        )
+
+def test_the_production_template_turns_the_number_check_on(clean_env):
+    """数字核算也是"生产该开、代码默认关"的一项，模板必须显式给值。
+
+    它与三道闸门放在一起，原因相同：默认关是为了让单测快、让开发机安静；
+    生产环境默认关意味着"交付里的数字没人核过"，而那是最难在事后发现的一类错。
+    这里只断言模板给了**有效值**，``claims.mode()`` 的取值口径仍由
+    ``tests/test_agent_delivery_claims.py`` 钉。
+    """
+    from pathlib import Path
+
+    from src.agents import claims
+
+    path = Path(__file__).resolve().parents[1] / "deploy" / "app" / "production.env"
+    values = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            name, _sep, value = line.partition("=")
+            values[name.strip()] = value.strip()
+
+    assert "AGENT_DELIVERY_VERIFY_NUMBERS" in values, "生产模板没有打开数字核算"
+    mode = values["AGENT_DELIVERY_VERIFY_NUMBERS"]
+    assert mode in claims.VERIFY_MODES and mode != "off", f"模板给的是 {mode!r}，等于没开"

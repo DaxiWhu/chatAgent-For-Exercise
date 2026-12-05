@@ -301,9 +301,16 @@ PromQL 是全串匹配，写成 `le="1"` 不会报错，只会让该规则**永�
 | `AGENT_RUN_TOKEN_BUDGET` | 一次运行没有 token 上限。账单要到**下一轮**（租户日额度）才被看见，而那时看起来是"用户额度不够"，不是"这一轮跑飞了" | `200000`（按最长正常任务的 2~3 倍定，先看 `agent_run_tokens_total` 的分布再收紧） |
 | `AGENT_RUN_TIMEOUT_SECONDS` | 没有墙钟上限 ⇒ 实际时长上界是**隐式**的 12 ×（模型 30s + 工具 20s）≈ 10 分钟，且没有人算得出它是怎么来的 | `600` |
 
+**照抄的地方**：`deploy/app/production.env` —— 三项都已按建议值写好，复制进仓库根的
+`.env`（compose 只读那里，见 `deploy/app/docker-compose.yml` 头部）即可；同文件里也把
+`AGENT_DELIVERY_VERIFY_NUMBERS=nudge` 一并给了。`tests/test_agent_guardaudit.py` 用
+**同一份判据**（`guardaudit._off`）验这份模板，写成 `200k` 这种"看着配了"的形态会让测试红。
+
 怎么确认落没落闸：
 
-* 启动日志一条 warning 列出**全部**未开的（`app.main._warn_about_disabled_guards`，仅生产环境）；
+* 启动日志一条 **error** 列出**全部**未开的（`app/main.py` 的 `_warn_about_disabled_guards`，仅生产环境）。
+  级别从 warning 提到 error（2026-12-05）：warning 会被当成"已知噪声"，而这一项意味着配置看起来齐、
+  实际一道闸都没开，与 `AgentGuardNotArmed` 的告警严重度必须一致；
 * 指标 `agent_guard_unset_total{switch="multistep_guard"|"token_budget"|"run_timeout"}` —— 启动时每项各加 1，判断口径与上面那条日志是**同一份代码**（`src/agents/guardaudit.py`）；
 * 告警规则 `AgentGuardNotArmed` 在 `deploy/alerts.yml`。
 

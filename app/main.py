@@ -1210,7 +1210,12 @@ def _warn_about_disabled_guards() -> None:
     off = guardaudit.report(production=True)
     if not off:
         return
-    logging.warning(
+    # error 而不是 warning（2026-12-05）：warning 会被默认日志级别之后的各种
+    # 「已知噪声」过滤掉，也会被值班的人当成"又是那三条"。这项不是噪声 ——
+    # 它意味着这次部署的长任务只有圈数上界，而配置项看起来是齐的（最坏的一种：
+    # 以为开了）。同时它已经在 agent_guard_unset_total 上可告警，级别与告警
+    # 的严重度保持一致，才不会出现"日志是 warning、告警是 page"这种自相矛盾。
+    logging.error(
         "生产环境的 agent 长任务防护未启用 %d 项：%s。"
         "当前这些任务只受 AGENT_MAX_TURNS（%s 圈）约束 —— 没有中途介入、没有成本上限、"
         "没有时长上限。有意如此可忽略本条；否则见 PRODUCTION_CONFIG.md 的长任务防护一节。",
