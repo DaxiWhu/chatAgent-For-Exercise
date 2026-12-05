@@ -11,6 +11,27 @@
 
 ## [Unreleased]
 
+### 修复 — 第 2 级退回按能力分三档：落盘动作不再把"撤回"整条路堵死（2026-12-05）
+
+**问题**：撤回白名单只收三个只读工具（`kb_search`/`research`/`review_draft`），而长任务
+的主力动作全是落盘（`save_text_asset`/`write_file`）与交付/出图。于是第 2 级对它们
+**永远不可用**：一触发就是"该退却退不了" ⇒ 直接第 3 级停 ⇒ 兜底判 `SYSTEM`
+（"需改代码"），把"模型卡住"误报成"机制故障"，值班的人去翻代码。
+
+**改法**：
+
+- `reflection._REVERT_KIND`：`read`（真撤回）/ `rewrite`（半撤回：上下文当没做过、
+  磁盘产物保留，注入文案明说"同名再写会覆盖"）/ `sticky`（不可逆，不撤）。
+  认不出的工具仍按 fail-safe 不撤（`side_effect`）。
+- 新增 `agent_revert_rewritten_total{tool}`、`agent_revert_unavailable_total{tool}`；
+  `agent_recovery_skipped_total{reason}` 增加 `unrevertable`。
+- `fallback`：`stopped == "unrevertable"` ⇒ `FAILED/reason=unrevertable/category=BUSINESS`
+  （转人工看那份产物），不再落 `guard_stop/SYSTEM`。
+
+**验证**：`tests/test_agent_reflection.py` 新增/改写 3 条（不可逆不撤并计数、半撤回成功
+且产物保留、三档判定矩阵），连带 `test_agent_fallback / test_agent_forced_reflection`
+共 146 passed。
+
 ### 新增 — 中途全景检查：一路顺畅的长任务，每 12 个动作看一眼方向（2026-12-05）
 
 **问题**：反思闸门的触发原因全是「有迹象才查」—— 失败、重复、震荡、换人。可最贵的

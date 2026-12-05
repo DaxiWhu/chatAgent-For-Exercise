@@ -254,6 +254,20 @@
 `history_budget` 的裁剪已经在做同类操作（删条目），所以这个口子是通的。
 上限 `AGENT_REFLECT_MAX_LEVEL2` 次。
 
+**✅ 按能力分三档（2026-12-05 落地，`reflection._REVERT_KIND`）**：原先白名单只收了
+三个只读工具，而长任务的主力都是落盘动作（`save_text_asset` / `write_file`）⇒ 第 2 级
+对它们等于永远不可用，一触发就直接滑到第 3 级"停"。
+
+| 档位 | 哪些工具 | 撤什么 | 代价与指标 |
+|---|---|---|---|
+| `read` | `kb_search` / `research` / `review_draft` | 全部（真撤回） | 没有代价 |
+| `rewrite` | `save_text_asset` / `write_file` | **只撤"做过"这件事**，磁盘上那份留着（同名再写会覆盖） | 模型可能重写同一路径（可接受）；`agent_revert_rewritten_total{tool}` 让"半撤"看得见 |
+| `sticky` | `deliver` / `generate_image` / 认不出的工具 | 不撤 | 按"该退却退不了"停；`agent_revert_unavailable_total{tool}` 回答"卡在哪类不可逆动作上" |
+
+⚠️ `rewrite` 是**半撤回**：删不掉的那部分必须同时告诉模型（注入文案明说"产物还在、
+同名再写会覆盖"）与看板（专门指标）。把它写成"真撤回"的后果是"重来"在磁盘上叠出
+第二份产物，而日志与指标里一切正常。
+
 **第 3 级 · 停止重试。** 见 §3.6。
 
 **"没纠正"怎么判**：步数继续累加 ⇒ 反思会再次触发 ⇒
@@ -351,9 +365,11 @@
 | `agent_run_tokens_total` | counter | `kind` / `agent` | **运行内 token 用量**（`input` / `output`，2026-10-21 加）。每次运行的量，带 `agent` 标签 ⇒ 能回答"钱花在哪个 agent 上"。 |
 | `agent_run_budget_stop_total` | counter | | token 预算烧穿而停下（`exit_reason="token_budget"`）。 |
 | `agent_run_tokens_unmeasured_total` | counter | `agent` | **配了预算却一个 token 都没量到**（网关不回 usage）。⚠️ 它在涨不等于出错，等于"这个部署里预算根本没生效" —— 此时别去调预算值。 |
-| `agent_recovery_skipped_total` | counter | `reason` | **到线了却没撤成**：`not_found`（那一步已被裁剪/压缩吃掉）/ `side_effect`（动作有副作用、白名单外）/ `capped`（额度用完）。⚠️ 它在涨说明"问题还在、但已经没得退了" ⇒ 该调额度，或该上第 3 级 ✅ 第 4 步已落地（这三个值现在**各对应一个第 3 级停因**，见 `PLAN_step5_fallback.md` §5） |
+| `agent_revert_rewritten_total` | counter | `tool` | **半撤回**发生了几次（2026-12-05）：落盘但幂等的动作被从上下文撤掉、磁盘产物保留。⚠️ 它在涨说明"重来"可能在同一路径上覆盖，也可能换了文件名叠出第二份 —— 需要按需检查产物目录。 |
+| `agent_revert_unavailable_total` | counter | `tool` | **想撤但这一步撤不了**（不可逆动作）而被迫第 3 级停止。⚠️ 它回答"长任务被哪类不可逆动作卡死"，是决定要不要给某个工具加半撤回档位的唯一依据。 |
+| `agent_recovery_skipped_total` | counter | `reason` | **到线了却没撤成**：`not_found`（那一步已被裁剪/压缩吃掉）/ `unrevertable`（不可逆动作，2026-12-05 从 `side_effect` 拆出）/ `side_effect`（认不出的工具，fail-safe）/ `capped`（额度用完）。⚠️ 它在涨说明"问题还在、但已经没得退了" ⇒ 该调额度，或该上第 3 级 ✅ 第 4 步已落地（这三个值现在**各对应一个第 3 级停因**，见 `PLAN_step5_fallback.md` §5） |
 | `agent_task_outcome_total` | counter | `outcome` / `agent` | **任务完成率**（缺口二）：delivered / partial / manual / failed ✅ 第 5 步已落地。⚠️ 标签值就是代码里那四个常量（同名同值 ⇒ 看板上"完成率掉了"能直接对到判定，中间不过一次翻译） |
-| `agent_fallback_total` | counter | `reason` / `agent` | 兜底各类原因各几次（`reason` 是**有限枚举**：none / error / off_track / guardrail / no_output / loop / stuck / max_turns / guard_stop）。⚠️ 2026-10-19 起枚举里**没有** `review_failed` —— 评审没过不再进兜底表（见 `PLAN_step5_fallback.md` §4 第③行） |
+| `agent_fallback_total` | counter | `reason` / `agent` | 兜底各类原因各几次（`reason` 是**有限枚举**：none / error / off_track / guardrail / no_output / loop / stuck / max_turns / guard_stop / unrevertable）。⚠️ 2026-10-19 起枚举里**没有** `review_failed` —— 评审没过不再进兜底表（见 `PLAN_step5_fallback.md` §4 第③行） |
 
 ⚠️ **两个 `agent` 标签是硬约定、不是风格**：一次请求 = N 次运行（转交那一轮是
 前台 + 文学 2 次），少了它按 `outcome` 聚合的看板会把"运行数"当"请求数"，阈值随之失真

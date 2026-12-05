@@ -165,6 +165,43 @@ _HEAVY_TOOLS = frozenset(
 #: ``build_slide_deck`` / ``make_illustration``（内部会落盘）。
 _REVERTABLE_TOOLS = frozenset({"kb_search", "research", "review_draft"})
 
+#: 工具 → 撤回**能力档位**（2026-12-05 新增；取代"只认三个只读工具"的单一白名单）。
+#:
+#: * ``read`` —— 纯读，撤掉它没有任何副作用，行为同改造前；
+#: * ``rewrite`` —— **落盘但幂等**：同名再写一次会覆盖同名文件 ⇒ 可以"半撤回"：
+#:   把这次动作从模型视野里撤掉、当它没发生过，磁盘上那份**留着**（下一次同路径写入
+#:   会覆盖它）。对长任务意义很大：主力产出工具（``save_text_asset``/``write_file``）
+#:   原先把"撤回"整条路堵死 ⇒ 第 2 级退化成"停"；
+#: * ``sticky`` —— 不可逆（``deliver`` 已发出、``generate_image`` 每次是新文件、
+#:   以及**认不出**的工具）：不撤，按"该退却退不了"停。
+#:
+#: ⚠️ ``rewrite`` 是"半"撤回而不是真撤回：删不掉的那部分必须让用户与指标都看得见
+#: （``agent_revert_rewritten_total{tool}``）；把它写成"真撤回"会让"重来"悄悄在
+#: 磁盘上叠出第二份产物，而日志里一切正常。
+_REVERT_KIND: dict[str, str] = {
+    "kb_search": "read",
+    "research": "read",
+    "review_draft": "read",
+    "save_text_asset": "rewrite",
+    "write_file": "rewrite",
+    "deliver": "sticky",
+    "generate_image": "sticky",
+}
+
+
+def revert_kind(tool: str) -> str:
+    """工具的撤回能力档位：``read`` / ``rewrite`` / ``sticky`` / ``unknown``。
+
+    认不出来的工具一律 ``unknown``（调用方按"不撤"处理，fail-safe）——
+    新加一个工具时"忘了登记"的表现必须是少撤一次，而不是撤掉一个不可逆的动作。
+    """
+    name = str(tool or "")
+    if name in _REVERT_KIND:
+        return _REVERT_KIND[name]
+    if name in _REVERTABLE_TOOLS:
+        return "read"
+    return "unknown"
+
 #: 触发原因 → 阈值取值函数。
 #:
 #: ⚠️ 存**函数**而不是数值：阈值必须每次现读环境变量（测试要能逐例改它，运维要能
@@ -516,7 +553,9 @@ class ReflectiveFinding:
         )
         return " ".join(parts)
 
-    def as_revert_note(self, *, goal: str = "", discard_delivery: bool = False) -> str:
+    def as_revert_note(
+        self, *, goal: str = "", discard_delivery: bool = False, rewritten: bool = False
+    ) -> str:
         """第 2 级的注入文本：**告诉模型那一步已经被撤掉了**。
 
         ⚠️ 不写"已撤掉"会得到最坏的一种组合：模型看不到那一步，却收到一段
@@ -534,6 +573,12 @@ class ReflectiveFinding:
         parts = [
             f"[自动检查] 系统已把{what}**及其之后的动作**从你看到的上下文里撤掉了。"
         ]
+        if rewritten:
+            # 半撤回必须说出来：不然模型会以为"文件没写成"，而磁盘上那份其实还在。
+            parts.append(
+                "⚠️ 这一步是落盘动作，属于**半撤回**：磁盘上的产物没有被删除，"
+                "同名再写会覆盖它；不要因为「上下文里没有这一步了」就当成文件不存在。"
+            )
         if self.problem in _PROBLEM_TEXT:
             parts.append(f"原因：{_PROBLEM_TEXT[self.problem]}。")
         if self.summary:
@@ -597,6 +642,13 @@ class ReflectionState:
 
     ⚠️ 不记它就是"只删这一次调用"：运行状态里的条目下一轮又会被拼回输入（见模块
     docstring 第 2 条），模型看到那条动作又回来了、很可能再调一次。
+    """
+
+    last_revert_tool: str = ""
+    """最近一次"该撤却撤不了"的工具名（只服务 ``agent_revert_unavailable_total`` 的标签）。
+
+    没有它，那条指标只能回答"有多少次撤不了"，回答不了"卡在哪类工具上"——
+    而决定"要不要给它加一个半撤回档位"看的正是后者。
     """
 
     panorama_seq: int = 0
@@ -1118,6 +1170,8 @@ async def _run(context: Any, evidence: str, trigger: str) -> None:
         state.reverted += 1
         finding.level = 2
     elif refusal:
+        if refusal == "unrevertable":
+            state.last_revert_tool = finding.tool
         observability.counter("agent_recovery_skipped_total", reason=refusal)
     # 账本（零新增调用）：给上一次同类介入结账，再记下这一次的级别。
     # 放在处置之后：账本记的是"这次用了第几级"，先记账后处置会把两次结论混在一起。
@@ -1158,10 +1212,12 @@ def _revert_decision(state: ReflectionState, finding: ReflectiveFinding) -> tupl
         # 额度用完（`AGENT_REFLECT_MAX_LEVEL2=0` 也落在这里）。它持续在涨说明
         # "问题还在、但已经没得退了" ⇒ 该调大额度，或者该上第 3 级（停止重试）。
         return False, "capped"
-    if finding.tool not in _REVERTABLE_TOOLS:
-        # 白名单外（落盘类 / 认不出来的工具）⇒ 不撤。⚠️ 这里如果认不出工具名
-        # （`finding.tool` 为空）也走这一支 —— fail-safe，宁可少撤一次。
-        return False, "side_effect"
+    kind = revert_kind(finding.tool)
+    if kind in ("sticky", "unknown"):
+        # 不可逆 / 认不出来的工具 ⇒ 不撤。⚠️ 认不出工具名（`finding.tool` 为空）也走
+        # 这一支 —— fail-safe，宁可少撤一次；但原因分开记：前者是"能力不够"，
+        # 后者是"我们不知道这工具会不会留东西"。
+        return False, "side_effect" if kind == "unknown" else "unrevertable"
     return True, ""
 
 
@@ -1174,7 +1230,8 @@ def _level3_reason(state: ReflectionState, finding: ReflectiveFinding, refusal: 
     if state.kinds.get(finding.problem, 0) < _level2_line():
         return ""
     if refusal:
-        # 「该退却退不了」：额度用完（``capped``）/ 那一步是落盘类不可撤（``side_effect``）。
+        # 「该退却退不了」：额度用完（``capped``）/ 不可逆动作（``unrevertable``）/
+        # 认不出的工具（``side_effect``）。三者都让第 2 级退化成"停"，但处置不同。
         return refusal
     if state.reverted > 0 and state.kinds.get(finding.problem, 0) > _level2_line():
         # 「撤了也没用」：已经成功撤过，同类问题**又**出现。
@@ -1190,6 +1247,12 @@ def _raise_stopped(state: ReflectionState) -> None:
     为什么在"抛"这一处计数、而不是在判定那一处：判定出来 ≠ 真的停成了 —— 若判定发生时
     运行已经跑完（不再有模型调用），刹车就踩不下去。这个指标要回答的是"**真的中断过几次**"。
     """
+    if state.stopped == "unrevertable":
+        # 「想撤但这一步撤不了」的**专门**计数（2026-12-05）：它回答"长任务到底
+        # 被哪类不可逆动作卡死"，是决定要不要给某个工具加半撤回档位的唯一依据。
+        observability.counter(
+            "agent_revert_unavailable_total", tool=state.last_revert_tool or "unknown"
+        )
     observability.counter(
         "agent_recovery_level_total",
         level="3",
@@ -1449,7 +1512,18 @@ async def inject_reflections(model_data: Any, *, context: Any = None) -> Any:
             changed = True
             # 撤回的语义是"从这一步到末尾全部重来" ⇒ 基于那些动作做出来的交付一并作废。
             discard = _discard_delivery(context, state, reason="revert")
-            notes.append(finding.as_revert_note(goal=goal, discard_delivery=discard))
+            notes.append(
+                finding.as_revert_note(
+                    goal=goal,
+                    discard_delivery=discard,
+                    rewritten=revert_kind(finding.tool) == "rewrite",
+                )
+            )
+            if revert_kind(finding.tool) == "rewrite":
+                # 半撤回：模型视野里当它没做过，磁盘上那份还在（会被下一次同路径写入覆盖）。
+                observability.counter(
+                    "agent_revert_rewritten_total", tool=finding.tool or "unknown"
+                )
             observability.counter(
                 "agent_recovery_level_total", level="2", problem=finding.problem or "unknown"
             )

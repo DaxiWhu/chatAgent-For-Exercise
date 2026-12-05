@@ -864,9 +864,24 @@ def test_revert_decision_requires_a_whitelisted_tool():
     )
     assert (ok, why) == (False, "capped")
 
+    # 落盘但**幂等**（同名覆盖写）⇒ 允许"半撤回"（2026-12-05 新增的中间档）。
     ok, why = R._revert_decision(
         R.ReflectionState(kinds=dict(due)),
         R.ReflectiveFinding(problem="loop", step=1, tool="save_text_asset"),
+    )
+    assert (ok, why) == (True, "")
+
+    # 不可逆（交付已发出）⇒ 不撤，原因是**能力不够**而不是"不知道它会不会留东西"。
+    ok, why = R._revert_decision(
+        R.ReflectionState(kinds=dict(due)),
+        R.ReflectiveFinding(problem="loop", step=1, tool="deliver"),
+    )
+    assert (ok, why) == (False, "unrevertable")
+
+    # 认不出的工具 ⇒ 不撤，fail-safe。
+    ok, why = R._revert_decision(
+        R.ReflectionState(kinds=dict(due)),
+        R.ReflectiveFinding(problem="loop", step=1, tool="some_new_tool"),
     )
     assert (ok, why) == (False, "side_effect")
 
@@ -975,10 +990,43 @@ def test_only_the_same_kind_of_problem_counts_towards_the_line(monkeypatch):
     assert ctx.reflection.reverted == 0
 
 
-def test_reverting_something_with_side_effects_is_skipped_and_counted(monkeypatch, sink):
-    """★ 落盘类动作**不撤**，但"本来该撤却没撤"必须**计数**。
+def test_reverting_an_irreversible_action_is_skipped_and_counted(monkeypatch, sink):
+    """★ 不可逆动作（交付已发出）**不撤**，但"本来该撤却没撤"必须**计数**。
 
     不计数的话"退回从没发生过"只能靠人盯着看 —— 而它跟"一直没出问题"长得一模一样。
+    """
+    monkeypatch.setattr(R, "_reflect_sync", _loop())
+    _enable(monkeypatch, AGENT_REFLECT_AFTER_TOOLS=1)
+    ctx = TaskContext()
+    for i in range(1, 4):
+        _do(ctx, "deliver", json.dumps({"text": f"d{i}"}), i)
+        _fire(ctx)
+
+    assert ctx.reflection.reverted == 0
+    assert [f.level for f in ctx.reflection.pending] == [1, 1, 1]
+    assert [e[3] for e in sink.counters("agent_recovery_skipped_total")] == [
+        {"reason": "unrevertable"}
+    ], "只有第 3 次（真到升级线那一次）该计 —— 前两次属正常"
+    # ★ 第 3 级：「该退却退不了」归**系统类** ⇒ 停（`PLAN_step5_fallback.md` §2）。
+    # 停因报 `unrevertable`，才知道"要撤回的动作不可逆"，而不是"没额度"。
+    assert ctx.reflection.stopped == "unrevertable"
+    # 真的踩下刹车时，指标要能回答"卡在哪个工具上"（决定要不要给它加半撤回档位的依据）。
+    with pytest.raises(R.AgentStoppedByGuard):
+        asyncio.run(R.inject_reflections(_inputs(), context=ctx))
+    assert [e[3] for e in sink.counters("agent_revert_unavailable_total")] == [
+        {"tool": "deliver"}
+    ]
+
+
+def test_a_rewritable_action_is_reverted_but_the_artifact_stays(monkeypatch, sink):
+    """★ 中间档（2026-12-05）：落盘但幂等的动作**允许撤回**，代价是产物留在磁盘。
+
+    守三件事：
+    * 撤回成功（不再退化成"停"—— 长任务的主力产出工具全都落盘，旧口径下第 2 级对它们
+      等于永远不可用）；
+    * 注入文案**明说**这是半撤回（否则模型会以为文件没写成，重做时可能换个文件名，
+      于是磁盘上叠出两份）；
+    * 指标 `agent_revert_rewritten_total{tool}` 能回答"有多少次是半撤的"。
     """
     monkeypatch.setattr(R, "_reflect_sync", _loop())
     _enable(monkeypatch, AGENT_REFLECT_AFTER_TOOLS=1)
@@ -987,14 +1035,24 @@ def test_reverting_something_with_side_effects_is_skipped_and_counted(monkeypatc
         _do(ctx, "save_text_asset", json.dumps({"name": f"n{i}"}), i)
         _fire(ctx)
 
-    assert ctx.reflection.reverted == 0
-    assert [f.level for f in ctx.reflection.pending] == [1, 1, 1]
-    assert [e[3] for e in sink.counters("agent_recovery_skipped_total")] == [
-        {"reason": "side_effect"}
-    ], "只有第 3 次（真到升级线那一次）该计 —— 前两次属正常"
-    # ★ 第 3 级：「该退却退不了」归**系统类** ⇒ 停（`PLAN_step5_fallback.md` §2）。
-    # 停因就是那个 refusal —— 报 `side_effect` 才知道"要撤回的动作不可撤"，而不是"没额度"。
-    assert ctx.reflection.stopped == "side_effect"
+    assert ctx.reflection.reverted == 1
+    assert ctx.reflection.stopped == "", "半撤回是**成功**的撤回，不该触发第 3 级"
+
+    items = (
+        _tool_items("c1", "save_text_asset", "已保存")
+        + _tool_items("c2", "save_text_asset", "已保存")
+        + _tool_items("c3", "save_text_asset", "已保存")
+    )
+    out = asyncio.run(R.inject_reflections(_inputs(*items), context=ctx))
+
+    assert [e[3] for e in sink.counters("agent_revert_rewritten_total")] == [
+        {"tool": "save_text_asset"}
+    ], "半撤回必须看得见"
+    note = out.input[-1]["content"]
+    assert "半撤回" in note and "同名再写会覆盖它" in note
+    assert not any(
+        getattr(i, "get", lambda *_: None)("call_id") == "c1" for i in out.input
+    ), "撤回后那条动作不该再出现在模型视野里"
 
 
 def test_reverting_when_the_budget_is_gone_is_counted(monkeypatch, sink):

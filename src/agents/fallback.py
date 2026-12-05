@@ -219,6 +219,8 @@ def decide(context: Any, *, exit_reason: str, answer: str) -> FallbackVerdict:
     # ⑤ 没有可交付的答复：**系统类**（停止 + 开发信号）。它包含三种情形，各自带上真原因，
     # 否则"兜底老在兜同一类事"与"偶发一次"在图上看不出来：
     #   · 第 3 级踩过刹车（`guard_stop`）—— 运行被打断，产出物根本来不及成形；
+    #   · 第 3 级因"这一步撤不了"而停（`unrevertable`）—— **业务类**，转人工看那份产物
+    #     （代码没坏，是模型卡在一个不可逆动作上；落 SYSTEM 会让值班的去翻代码）；
     #   · 轮次烧完（`max_turns`）—— ⚠️ 实测那一刻步骤清单可能**全是 ok**（模型在正常调工具、
     #     只是没收敛），所以这一路只能靠 `exit_reason` 判，不能只看清单；
     #   · token 预算烧穿（`token_budget`，2026-10-21）—— 同上：它是"别再花了"，
@@ -227,6 +229,11 @@ def decide(context: Any, *, exit_reason: str, answer: str) -> FallbackVerdict:
     #     不是"内容不对"；同样只能靠 `exit_reason`（此时步骤清单可能全是 ok）；
     #   · 其余（跑完了、没报错、就是什么都没说出来）。
     if not produced:
+        if stopped == "unrevertable":
+            # 第 3 级因为"这一步撤不了"而停（2026-12-05）：这是**业务类**，不是系统故障 ——
+            # 代码没坏，是模型卡在一个不可逆动作上把额度耗光了。落 SYSTEM 会让值班的人
+            # 去翻代码，而正确处置是看一眼那个交付物、决定要不要人工补完。
+            return _v(FAILED, "unrevertable", BUSINESS)
         if stopped:
             return _v(FAILED, "guard_stop", SYSTEM)
         if exit_reason == "max_turns":
@@ -306,6 +313,8 @@ def _signal(kinds: dict[str, int], stopped: str | None, exit_reason: str) -> str
         return "loop"
     if kinds.get("stuck"):
         return "stuck"
+    if stopped == "unrevertable":
+        return "unrevertable"
     if stopped:
         return "guard_stop"
     if exit_reason == "token_budget":
