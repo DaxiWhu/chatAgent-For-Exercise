@@ -560,6 +560,18 @@ class ReflectionState:
     docstring 第 2 条），模型看到那条动作又回来了、很可能再调一次。
     """
 
+    intervened: dict[str, tuple[int, int]] = field(default_factory=dict)
+    """每类问题**最近一次介入**发生在第几个动作、用了第几级 —— 反思账本的记账位。
+
+    ``{problem: (动作数, 级别)}``。只用来回答一件事：**上一次介入到底管住了没有**。
+    窗口内同类问题再现 ⇒ ``agent_reflection_recurred_total``；撑过窗口（或撑到运行结束）
+    ⇒ ``agent_reflection_held_total``。两者都**不新增任何模型调用**，纯粹是既有结论的
+    二次记账 —— 这正是它能常开、而反思本身默认关的原因。
+
+    ⚠️ 用"第几个动作"而不是墙钟：动作数是单调的、跑得快慢无关，而墙钟会被模型延迟、
+    工具耗时、机器负载搅乱 —— 用它算窗口，慢机器上窗口更宽松，结论不可比。
+    """
+
     last_problem: str = ""
     """最近一次判出来的问题类型（``loop`` / ``stuck`` / ``off_track``）。
 
@@ -599,6 +611,70 @@ def _state_of(context: Any) -> ReflectionState | None:
     """从上下文取状态（走鸭子类型，避免 ``reflection`` ↔ ``context`` 循环导入）。"""
     state = getattr(context, "reflection", None)
     return state if isinstance(state, ReflectionState) else None
+
+
+def _recur_window() -> int:
+    """同类问题隔多少动作内再现，算"上次的介入没管住"（``AGENT_REFLECT_RECUR_WINDOW``）。
+
+    默认 6：与 ``_after_tools()`` 的 8 同一量级但略小 —— 一次提醒之后，模型通常还要
+    再走一两个动作才看得出来改没改；窗口取 8 会把"改了两个动作又犯"算成管住了。
+    """
+    return env_int("AGENT_REFLECT_RECUR_WINDOW", 6, lo=1)
+
+
+def _action_count(context: Any) -> int:
+    """这次运行到目前为止**已经结束**的动作数（取不到按 0）。
+
+    取 0 的后果是账本一律算"窗口内再现"（``seq - 0 <= window`` 只在 seq 很小时成立，
+    其余算撑住了）—— 两种误判都只影响一个观测指标，不影响任何处置，方向可接受。
+    """
+    steps = list(getattr(getattr(context, "steps", None), "steps", []) or [])
+    return len([s for s in steps if getattr(s, "settled", False)]) or len(steps)
+
+
+def _ledger(state: ReflectionState, context: Any, finding: ReflectiveFinding) -> None:
+    """反思账本：给上一次同类介入结一次账，再记下这一次（2026-12-05，零新增调用）。
+
+    为什么需要它
+    ----------
+    ``agent_recovery_level_total{level,problem}`` 只说"介入了几次"，回答不了
+    "介入**有没有用**"。于是所有阈值（8 / 3 / 2 / 3 / 2、三级上限、窗口）都是拍的，
+    调整只能靠感觉。这里用**已经发生的两件事**（同类问题再现了 / 撑过了窗口）结账，
+    产出一个可以直接读的比率：``held / (held + recurred)``。
+
+    ⚠️ 只记账、不改处置：账本要是反过来影响"这次撤不撤"，它就变成了第二个判据，
+    而第二个判据的阈值又要靠另一个账本来校准 —— 那是递归，不是观测。
+    """
+    problem = finding.problem or "unknown"
+    seq = _action_count(context)
+    previous = state.intervened.get(problem)
+    if previous is not None:
+        prev_seq, prev_level = previous
+        if seq - prev_seq <= _recur_window():
+            observability.counter(
+                "agent_reflection_recurred_total", problem=problem, level=str(prev_level)
+            )
+        else:
+            observability.counter(
+                "agent_reflection_held_total", problem=problem, level=str(prev_level)
+            )
+    state.intervened[problem] = (seq, int(finding.level))
+
+
+def finalize(context: Any) -> None:
+    """运行结束时给还没结账的介入统一记「撑住了」（runner 在每个出口调一次）。
+
+    为什么要一次"收尾结账"：撑住的介入**永远不会再有下一次触发**，不在这里记，
+    账本上就只看得见失败的那一半 —— 那个比率会让人误以为介入从来没管用过。
+    """
+    state = _state_of(context)
+    if state is None:
+        return
+    for problem, (_seq, level) in list(state.intervened.items()):
+        observability.counter(
+            "agent_reflection_held_total", problem=problem, level=str(level)
+        )
+    state.intervened.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -973,6 +1049,9 @@ async def _run(context: Any, evidence: str, trigger: str) -> None:
         finding.level = 2
     elif refusal:
         observability.counter("agent_recovery_skipped_total", reason=refusal)
+    # 账本（零新增调用）：给上一次同类介入结账，再记下这一次的级别。
+    # 放在处置之后：账本记的是"这次用了第几级"，先记账后处置会把两次结论混在一起。
+    _ledger(state, context, finding)
     # 第 3 级：该退却退不了 / 撤了也没用 ⇒ 置停因。⚠️ 这里**只置标记、不抛** —— 这是
     # 后台任务，抛出去没人接。真正的"停"在下一次注入口（那里才握有控制权）。
     state.stopped = state.stopped or _level3_reason(state, finding, refusal)

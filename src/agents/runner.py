@@ -1046,6 +1046,14 @@ async def run_agent(
     # 忘了减 before，表现是"某个 agent 的成本偏高"，而两次读数都"看起来正常"。
     budget.report(slice_of_run, agent=getattr(agent, "name", ""))
 
+    # ★ 反思账本收尾（2026-12-05）：给"撑住了"的介入结账。
+    #   放在复盘之前：账本与复盘都只是记账，但账本的 label 来自本次运行，
+    #   越早结越不容易被后面的写记忆失败带偏。
+    try:
+        reflection.finalize(context)
+    except Exception:  # noqa: BLE001
+        logging.debug("反思账本收尾异常（已忽略）", exc_info=True)
+
     # ★ 复盘沉淀（2026-12-05）：异常收尾时把"卡在哪"写成一句记忆，下次还能想起来。
     #   放在指标之后：先记账，再决定要不要留话。``retro.note`` 自己吞掉所有失败
     #   （写记忆失败只 warning），这里再包一层是因为"熔断路径上抛异常"的代价是

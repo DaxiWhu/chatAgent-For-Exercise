@@ -61,6 +61,7 @@ _KNOBS = (
     "AGENT_REFLECT_MAX_FIRES",
     "AGENT_REFLECT_TIMEOUT",
     "AGENT_REFLECT_WAIT_SECONDS",
+    "AGENT_REFLECT_RECUR_WINDOW",
     "AGENT_HISTORY_TOKEN_LIMIT",
 )
 
@@ -1502,3 +1503,103 @@ def test_the_step_section_keeps_the_latest_steps_even_when_the_plan_is_long():
 
     assert "第 12 步" in evidence
     assert "另有 2 步已收尾，未列出" in evidence
+
+# --------------------------------------------------------------------------- #
+# 反思账本：上一次介入到底管住了没有（零新增调用）
+# --------------------------------------------------------------------------- #
+def _ledger_counts(sink) -> tuple[list[str], list[str]]:
+    """``(recurred 的问题, held 的问题)``，按标签取，便于断言"结的是哪一笔账"。"""
+    recurred = [
+        labels["problem"]
+        for _n, _name, _amount, labels in sink.counters("agent_reflection_recurred_total")
+    ]
+    held = [
+        labels["problem"]
+        for _n, _name, _amount, labels in sink.counters("agent_reflection_held_total")
+    ]
+    return recurred, held
+
+
+def test_each_side_effectful_tool_is_still_side_effectful():
+    """账本不改白名单：它只记账，不改"能不能撤"这件已经定过的事。"""
+    assert "kb_search" in R._REVERTABLE_TOOLS
+    assert "save_text_asset" not in R._REVERTABLE_TOOLS
+
+
+def test_the_ledger_reports_a_recurrence_inside_the_window(sink):
+    """同类问题在窗口内又来一次 ⇒ 上一次的介入算"没管住"。"""
+    ctx = TaskContext()
+    _do(ctx, "kb_search", '{"q": 1}', 1)
+    R._ledger(ctx.reflection, ctx, R.ReflectiveFinding(problem="loop", level=1))
+    _do(ctx, "kb_search", '{"q": 2}', 2)
+    R._ledger(ctx.reflection, ctx, R.ReflectiveFinding(problem="loop", level=1))
+
+    recurred, held = _ledger_counts(sink)
+    assert recurred == ["loop"]
+    assert held == []
+
+
+def test_the_ledger_reports_a_hold_once_the_window_passes(sink, monkeypatch):
+    """撑过窗口才复发 ⇒ 上一次的介入算"管住了"，这一次重新记账。"""
+    monkeypatch.setattr(R, "_recur_window", lambda: 2)
+    ctx = TaskContext()
+    _do(ctx, "kb_search", '{"q": 1}', 1)
+    R._ledger(ctx.reflection, ctx, R.ReflectiveFinding(problem="stuck", level=1))
+    # 又走了 4 个动作才复发：距上次 4 > 窗口 2 ⇒ 上一次算"管住了"。
+    for i in range(2, 6):
+        _do(ctx, "kb_search", json.dumps({"q": i}), i)
+    R._ledger(ctx.reflection, ctx, R.ReflectiveFinding(problem="stuck", level=1))
+
+    recurred, held = _ledger_counts(sink)
+    assert held == ["stuck"]
+    assert recurred == []
+
+
+def test_a_different_problem_does_not_settle_the_previous_one(sink):
+    """账本按问题类型分开记：``loop`` 的介入不该被 ``stuck`` 的出现结账。"""
+    ctx = TaskContext()
+    _do(ctx, "kb_search", "{}", 1)
+    R._ledger(ctx.reflection, ctx, R.ReflectiveFinding(problem="loop", level=1))
+    _do(ctx, "kb_search", "{}", 2)
+    R._ledger(ctx.reflection, ctx, R.ReflectiveFinding(problem="stuck", level=1))
+
+    assert sink.counters("agent_reflection_recurred_total") == []
+    assert sink.counters("agent_reflection_held_total") == []
+
+
+def test_finalize_settles_the_unsettled_as_held(sink):
+    """运行结束时还没复发的介入，一律记"撑住了" —— 否则账本只看得见失败的那一半。"""
+    ctx = TaskContext()
+    _do(ctx, "kb_search", "{}", 1)
+    R._ledger(ctx.reflection, ctx, R.ReflectiveFinding(problem="off_track", level=2))
+
+    R.finalize(ctx)
+    recurred, held = _ledger_counts(sink)
+    assert held == ["off_track"]
+    assert recurred == []
+    # 结完账就清空：再调一次不该重复记（否则比率被人为做大）。
+    R.finalize(ctx)
+    assert len(_ledger_counts(sink)[1]) == 1
+
+
+def test_finalize_is_safe_without_reflection_state(sink):
+    """没有反思状态（闸门关着 / 上下文形态不同）时收尾必须是个空操作。"""
+    R.finalize(SimpleNamespace())
+    R.finalize(TaskContext())
+    assert sink.counters("agent_reflection_held_total") == []
+
+def test_the_run_ends_by_settling_the_ledger(tmp_path, monkeypatch):
+    """★ 接线钉子：``run_agent`` 收尾时必须调 ``reflection.finalize``。
+
+    单独测 ``finalize`` 只证明"函数会对"，证明不了"运行结束时真的会调"——
+    而这条接线断了的表现是**账本永远只记失败的那一半**（撑住的介入没人结账），
+    比率偏低、看起来"介入没什么用"，然后有人去调阈值 —— 调的是错的旋钮。
+    """
+    called: list[object] = []
+    monkeypatch.setattr(R, "finalize", lambda ctx: called.append(ctx))
+
+    ctx = make_ctx(tmp_path)
+    model = ScriptedModel([decide("答复。")])
+    asyncio.run(_run_frontline("写一段文字", ctx=ctx, model=model))
+
+    assert called == [ctx]

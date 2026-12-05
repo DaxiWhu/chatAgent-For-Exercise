@@ -345,6 +345,8 @@
 | `agent_reflection_timeout_total` | counter | | 反思没跑完 ✅ 第三步已落地（超时单独计数：它指向**配置**，与"网关抖动"处置不同） |
 | `agent_reflection_late_total` | counter | | 结论没赶上（白跑）✅ 第三步已落地（它在涨 ⇒ `AGENT_REFLECT_TIMEOUT` 或阈值配得不合适） |
 | `agent_recovery_level_total` | counter | `level` / `problem` | 1 / 2 / 3 各发生几次，**且能按问题类型归因**（2026-10-21 加 `problem` 标签）。⚠️ 加标签前的形态只能回答"回退了几次"，回答不了"因为哪类问题回退的" —— 而 loop 要改做事方式、stuck 要查工具/数据、off_track 要改约束，三者的处法完全不同。🟰 **"回滚频率"就是这一条的 `level="2"`**（撤回那一步），`level="3"` 是刹车；两者各有告警（`AgentRevertFrequent` / `AgentGuardStopFrequent`）。 |
+| `agent_reflection_recurred_total` | counter | `problem` / `level` | **上一次介入没管住**（2026-12-05 加，零新增调用）：同类问题在上一次介入后 `AGENT_REFLECT_RECUR_WINDOW`（默认 6）个动作内再现。 |
+| `agent_reflection_held_total` | counter | `problem` / `level` | **上一次介入管住了**：撑过窗口，或撑到运行结束（`reflection.finalize` 统一结账）。⚠️ 两者一起读 `held/(held+recurred)` 才是「介入有效率」—— 只看 recurred 会把"没再犯"的介入全部漏掉，比率永远偏低。 |
 | `agent_action_oscillation_total` | counter | `period` | **两个动作来回**（`A→B→A→B`，2026-10-21 加）。口径是"每多转一整圈记一次"，所以 `sum` = 多转了几圈，不是"震荡事件数"。⚠️ 它补的是 `agent_action_repeats_total` 的结构性盲区：来回试时每个动作都只做两次，重复判据（阈值 3）完全沉默。 |
 | `agent_run_tokens_total` | counter | `kind` / `agent` | **运行内 token 用量**（`input` / `output`，2026-10-21 加）。每次运行的量，带 `agent` 标签 ⇒ 能回答"钱花在哪个 agent 上"。 |
 | `agent_run_budget_stop_total` | counter | | token 预算烧穿而停下（`exit_reason="token_budget"`）。 |
