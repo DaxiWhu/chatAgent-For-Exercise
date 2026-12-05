@@ -118,6 +118,7 @@ from . import (
     retro,
     runtime,
     supplements,
+    taskswitch,
     toolselect,
 )
 
@@ -835,6 +836,19 @@ async def run_agent(
     else:
         session = session_for(session_id)
         run_input = _build_input_items(prompt, context, session, append_prompt)
+        # ★ 多轮任务切换（2026-12-05）：用户中途换了需求时，模型会继续按上一轮的目标
+        #   收尾（甚至补完旧计划剩下的步骤）—— 没有任何报错。这里只插一句"看起来换了
+        #   任务"的提示，**不改写** context.goal、也不清计划：误判的代价必须只是"一句
+        #   可以忽略的话"。判据与理由见 taskswitch 模块 docstring。
+        #   ⚠️ 人工打回轮不判：那一轮的 prompt 还是原话，真正的指令是意见。
+        if not context.human_feedback:
+            try:
+                hint = await taskswitch.note_for(session_id, prompt)
+            except Exception as e:  # noqa: BLE001  提示失败不该打挂整轮
+                logging.debug("任务切换检测失败（已忽略）：%s", e)
+                hint = ""
+            if hint:
+                run_input = [*run_input, {"role": "system", "content": hint}]
         # ★ 任务执行中补充：水位必须在 run **开始之前**定格。
         # 现取的话，注入口每次模型调用都会把"调用之前的所有补充"当成新的，
         # 同一条要求会在每一轮被重复拼进去（表现成"模型突然反复强调一句补充"）。
