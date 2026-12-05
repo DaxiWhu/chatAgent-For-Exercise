@@ -37,6 +37,7 @@ pytest.importorskip("agents", reason="openai-agents 未安装 ⇒ agent 链路�
 from agents.run_config import ModelInputData  # noqa: E402
 
 from src import observability  # noqa: E402
+from src.agents import plan as P  # noqa: E402
 from src.agents import reflection as R  # noqa: E402
 from src.agents.context import TaskContext  # noqa: E402
 from tests._agents_testkit import (  # noqa: E402
@@ -1453,3 +1454,51 @@ def test_level3_carries_the_problem_that_triggered_it(sink):
     assert [e[3] for e in sink.counters("agent_recovery_level_total")] == [
         {"level": "3", "problem": "stuck"}
     ]
+
+# --------------------------------------------------------------------------- #
+# 「每一步交回来的东西」：预期 vs 结果并排（2026-12-05）
+# --------------------------------------------------------------------------- #
+def _planned(ctx: TaskContext, *pairs) -> None:
+    """给上下文挂一份计划，并把给定步骤标成 done（带结果）。"""
+    ctx.plan = P.build(
+        [P.PlanStepInput(title=f"第 {i} 步的安排", expect="交出 3 条带数字的对比")
+         for i in range(1, len(pairs) + 1)]
+    )
+    for step, result in zip(ctx.plan.steps, pairs):
+        # mark 是**原地改**并返回那一步（不是返回新计划）—— 写反了会让 context.plan
+        # 变成一个 Step，证据里整段计划静默消失。
+        P.mark(ctx.plan, step.id, "done", result, ok_actions=99)
+
+
+def test_evidence_pairs_each_finished_step_with_its_expectation():
+    """★ 只给"做完了没有"判不出"交回来的是不是这一步该交的"。
+
+    证据里必须**并排**出现这一步自己写的预期与它交回的结果 —— 监督模型要拿两者对照。
+    """
+    ctx = TaskContext()
+    _planned(ctx, "已读取 src/agents/plan.py（120 行）")
+
+    evidence = R.evidence_of(ctx)
+
+    assert "每一步交回来的东西" in evidence
+    assert "预期：交出 3 条带数字的对比" in evidence
+    assert "结果：已读取 src/agents/plan.py（120 行）" in evidence
+
+
+def test_the_step_section_is_absent_until_something_is_settled():
+    """一步都没收尾时不写这一段：没有"结果"可对，写了只是噪声。"""
+    ctx = TaskContext()
+    ctx.plan = P.build([P.PlanStepInput(title="第一步的安排", expect="交出 3 条对比")])
+
+    assert "每一步交回来的东西" not in R.evidence_of(ctx)
+
+
+def test_the_step_section_keeps_the_latest_steps_even_when_the_plan_is_long():
+    """12 步都收尾时保留的是**最后**几步 —— ``_plan_line`` 整段截断砍掉的正是它们。"""
+    ctx = TaskContext()
+    _planned(ctx, *[f"第 {i} 步的结果，含 2026 年 1{i} 月的数字" for i in range(1, 13)])
+
+    evidence = R.evidence_of(ctx)
+
+    assert "第 12 步" in evidence
+    assert "另有 2 步已收尾，未列出" in evidence

@@ -767,6 +767,41 @@ def _plan_line(context: Any) -> str:
     return text
 
 
+def _steps_line(context: Any) -> str:
+    """已完成 / 卡住步骤的「预期 vs 结果」并排（没有计划、或一步都没收尾时返回空串）。
+
+    为什么不靠上面那份 ``_plan_line``：它整段被截到 ``_MAX_PLAN_CHARS``=900 字，
+    12 步都带结果时后面几步会被砍掉 —— 而"第 9 步交回来的东西对不上它自己的预期"
+    恰恰是最该被看见的那一条（截断总是先砍掉最后发生的、也就是最新的事实）。
+
+    这里给每步**各自**截断，步数也有上限，保证"最后几步"一定在。
+    """
+    current = getattr(context, "plan", None)
+    if current is None:
+        return ""
+    try:
+        settled = [s for s in current.steps if s.status in ("done", "blocked")]
+    except Exception:  # noqa: BLE001 - 证据拼不出来不该打断检查
+        return ""
+    if not settled:
+        return ""
+    lines = ["每一步交回来的东西（对照它自己开工时写的「预期」看，别只看状态是不是 done）："]
+    for step in settled[-_MAX_STEP_LINES:]:
+        expect = " ".join(str(getattr(step, "expect", "") or "").split())
+        result = " ".join(str(getattr(step, "result", "") or "").split()) or "（没写结果）"
+        if len(expect) > _STEP_EXPECT_CHARS:
+            expect = expect[:_STEP_EXPECT_CHARS] + "…"
+        if len(result) > _STEP_RESULT_CHARS:
+            result = result[:_STEP_RESULT_CHARS] + "…"
+        mark = "done" if step.status == "done" else "blocked"
+        lines.append(
+            f"- 第 {step.id} 步 {step.title}｜预期：{expect}｜结果：{result}｜状态：{mark}"
+        )
+    if len(settled) > _MAX_STEP_LINES:
+        lines.append(f"（另有 {len(settled) - _MAX_STEP_LINES} 步已收尾，未列出）")
+    return "\n".join(lines)
+
+
 def evidence_of(context: Any, *, trigger: str = "") -> str:
     """交给反思模型的**证据**（结构化、只给有迹象的那几条）。
 
@@ -831,6 +866,11 @@ def evidence_of(context: Any, *, trigger: str = "") -> str:
     plan_line = _plan_line(context)
     if plan_line:
         lines.append(plan_line)
+    # 每一对「预期 / 结果」并排给（2026-12-05）：只给"做完了没有"判不出
+    # "交回来的东西是不是这一步该交的"—— 而那是假完成最隐蔽的一种形态。
+    steps_line = _steps_line(context)
+    if steps_line:
+        lines.append(steps_line)
     oscillate = counts.get("oscillate", 0)
     tally = (
         f"工具调用共 {counts['tools']} 次（其中重量级 {counts['heavy']} 次），"
@@ -863,6 +903,16 @@ _MAX_PLAN_CHARS = 900
 
 _MAX_EVIDENCE = 20
 """证据条数上限 —— 反思的输入也要有界（它与主线共用同一个网关配额）。"""
+
+_MAX_STEP_LINES = 10
+_STEP_EXPECT_CHARS = 80
+_STEP_RESULT_CHARS = 160
+"""「预期 vs 结果」并排那一段的预算（见 ``_steps_line``）。
+
+为什么每步单独截、而不是整段截：``_plan_line`` 是整段截到 900 字，砍的总是**最后**
+几步；而"最近几步交回来的东西"恰恰是这次检查要看的事实。每步各自截，10 步 ×
+（80 + 160 + 标题）≈ 3 千字符，有界且不随任务长度膨胀。
+"""
 
 _MAX_SEQUENCE = 10
 """"最近的动作顺序"最多列几步。
@@ -1046,15 +1096,20 @@ _REFLECT_PROMPT = (
     "- loop：在原地打转。两种形态都算：**同一个动作被反复做**，"
     "以及**两三个动作来回重复**（A→B→A→B，换了个做法但思路没换）。\n"
     "- stuck：卡住了 —— 反复失败，没有推进。\n"
-    "- off_track：偏离了原来的任务。**下面三种形态，命中任意一条就要判它**：\n"
+    "- off_track：偏离了原来的任务。**下面四种形态，命中任意一条就要判它**：\n"
     "  ① **换了主题** —— 做的是另一件事，哪怕做得很完整、很漂亮；\n"
     "  ② **只做了一半就宣布完成** —— 目标要的三样只交了一样，却说「已完成」；\n"
     "  ③ **用不相干的资料顶替** —— 目标要 A 类材料（知识库里的、指定范围的），"
     "交的却是 B 类（凭印象写的、别处的、来源说不清的）。\n"
+    "  ④ **交回来的东西对不上这一步的预期** —— 下面若给了「每一步交回来的东西」，"
+    "就把每一步的「结果」与它自己写的「预期」对一遍：预期要 3 条带数字的对比，"
+    "结果写的是「读了某个文件」；预期要一份表格，结果只有一段说明 —— 这算假完成，"
+    "因为结果看着很具体，却不是这一步该交的东西。只在**明显不是同一样东西**时判；"
+    "预期写得笼统、结果确实覆盖了它时给 ok。\n"
     "\n"
     "判 off_track 时必须对照第一行的「原始目标」：问自己"
     "「照现在这条路走下去，还能交付目标要的那个东西吗」。"
-    "三条都不命中时给 ok —— 目标没写全、动作看起来绕着走但仍在为它服务，都算 ok。\n"
+    "四条都不命中时给 ok —— 目标没写全、动作看起来绕着走但仍在为它服务，都算 ok。\n"
     "\n"
     "判断 loop 时以「最近的动作顺序」那一行为准，不要只看计数："
     "两个动作各自只做过两次，也可能已经是一个来回。\n"
