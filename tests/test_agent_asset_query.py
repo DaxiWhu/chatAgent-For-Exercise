@@ -174,6 +174,106 @@ def test_a_huge_table_is_truncated_at_the_row_cap(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# 模型写逻辑：一条只读 SQL
+#
+# 五种固定算子覆盖不了"交集、环比、窗口、多列条件"。这里放开的是**逻辑**，不是
+# 权限：只读、只查这张表、有时间上限、结果截断。下面既测"算得对"，也测"逃不出去"。
+# --------------------------------------------------------------------------- #
+def test_sql_can_group_filter_and_order():
+    out = assetquery.run(
+        CSV,
+        op="sql",
+        sql="select region, sum(revenue) as total from data group by region "
+        "having total > 40 order by total desc",
+    )
+    assert "华东 | 220" in out
+    assert "华北 | 50" in out
+    assert "西南" not in out, "having 必须真的过滤掉"
+
+
+def test_sql_window_functions_work():
+    out = assetquery.run(
+        CSV,
+        op="sql",
+        sql="select region, revenue, rank() over (partition by region order by revenue desc) r "
+        "from data",
+    )
+    assert "华东 | 120 | 1" in out
+
+
+def test_sql_refuses_to_touch_other_databases():
+    """ATTACH 能读宿主上任意文件 —— 这是这一层最危险的越权入口。"""
+    with pytest.raises(assetquery.QueryError):
+        assetquery.run(CSV, op="sql", sql="attach database '/tmp/other.db' as other")
+
+
+def test_sql_refuses_to_write():
+    with pytest.raises(assetquery.QueryError) as err:
+        assetquery.run(CSV, op="sql", sql="delete from data")
+    assert "只读" in str(err.value)
+
+
+def test_sql_refuses_metadata_probing():
+    """``pragma_table_info`` 是"表值函数"形态，能绕开对 PRAGMA 关键字的前置检查。"""
+    with pytest.raises(assetquery.QueryError) as err:
+        assetquery.run(CSV, op="sql", sql="select * from pragma_table_info('data')")
+    assert "not authorized" in str(err.value) or "没跑通" in str(err.value)
+
+
+def test_sql_cannot_load_extensions():
+    with pytest.raises(assetquery.QueryError):
+        assetquery.run(CSV, op="sql", sql="select load_extension('evil')")
+
+
+def test_sql_refuses_multiple_statements():
+    with pytest.raises(assetquery.QueryError) as err:
+        assetquery.run(CSV, op="sql", sql="select 1; select 2")
+    assert "statement" in str(err.value).lower() or "没跑通" in str(err.value)
+
+
+def test_sql_is_interrupted_instead_of_running_forever():
+    """一个漏了连接条件的自连接足够让 5 万行变成 25 亿行。"""
+    import time
+
+    started = time.monotonic()
+    with pytest.raises(assetquery.QueryError) as err:
+        assetquery.run(
+            CSV,
+            op="sql",
+            sql="with recursive c(x) as (select 1 union all select x + 1 from c) "
+            "select count(*) from c",
+        )
+    assert "秒" in str(err.value)
+    assert time.monotonic() - started < assetquery.SQL_TIMEOUT_SECONDS + 3
+
+
+def test_sql_says_when_there_are_more_rows_than_it_shows():
+    body = "n,v\n" + "\n".join(f"{i},{i}" for i in range(50)) + "\n"
+    out = assetquery.run(body, op="sql", sql="select * from data", limit=5)
+    assert "至少" in out
+
+
+def test_sql_works_on_plain_text_as_one_line_column():
+    text = "启动完成\n读取配置失败: EACCES\n重试\n"
+    out = assetquery.run(text, op="sql", sql="select line from data where line like '%失败%'")
+    assert "EACCES" in out
+
+
+def test_sql_keeps_a_numeric_column_numeric_despite_blank_cells():
+    """报表里的空单元格很常见；它不该把整列降级成文本（否则 sum 静默少算）。"""
+    body = "region,revenue\n华东,100\n华北,\n华东,120\n"
+    out = assetquery.run(body, op="sql", sql="select sum(revenue) from data")
+    assert "220" in out
+
+
+def test_sql_warns_when_a_column_mixes_numbers_and_words():
+    """混了"暂无"的金额列：SUM 会把文字当 0，不点出来就是一次静默错账。"""
+    body = "region,revenue\n华东,100\n华北,暂无\n"
+    out = assetquery.run(body, op="sql", sql="select sum(revenue) from data")
+    assert "混着非数字" in out and "暂无" in out
+
+
+# --------------------------------------------------------------------------- #
 # 工具层：原文真的没进上下文，而且这件事被说出来
 # --------------------------------------------------------------------------- #
 def _call(tool, state, **kwargs) -> str:
@@ -247,6 +347,23 @@ def test_an_oversized_file_is_refused_instead_of_loaded(monkeypatch, scratch, st
     monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
     got = _call(tools.query_asset, state, path="big.txt")
     assert "太大" in got
+
+
+def test_the_tool_passes_sql_through(monkeypatch, scratch, state, sink):
+    (scratch / "sales.csv").write_text(CSV, encoding="utf-8", newline="")
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+
+    out = _call(
+        tools.query_asset,
+        state,
+        path="sales.csv",
+        op="sql",
+        sql="select sum(revenue) as total from data",
+    )
+
+    assert "300" in out
+    assert "没有进上下文" in out
+    assert [item["op"] for item in sink.values("agent_asset_query_total")] == ["sql"]
 
 
 # --------------------------------------------------------------------------- #

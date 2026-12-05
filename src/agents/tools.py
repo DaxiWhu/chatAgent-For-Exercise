@@ -649,6 +649,7 @@ def query_asset(
     agg: str = "",
     value: str = "",
     pattern: str = "",
+    sql: str = "",
     limit: int = 20,
     offset: int = 0,
 ) -> str:
@@ -666,9 +667,15 @@ def query_asset(
       · ``group`` —— 按 ``by`` 分组后对 ``column`` 做 ``agg``（count/sum/mean/min/max）
       · ``filter`` —— ``column`` 等于 ``value`` 的行
       · ``grep`` —— 纯文本里正则命中 ``pattern`` 的行
+      · ``sql`` —— 在这个文件上跑一条**只读** SQL（``sql`` 参数）。数据被装成一张叫
+        ``data`` 的表，列名就是表头。任意分组/窗口/自定义条件都走这条；只允许
+        SELECT / WITH，能读别的文件、改数据、读元数据的语句一律拒绝，超过 2 秒中止
 
     什么时候别用它：不确定文件长什么样时先用它 ``head``，**不要**先用 ``read_file``
     把整份读进来 —— 那次读入会把后面每一轮的上下文都撑大。
+
+    要算的东西用固定算子表达不了（交集、环比、窗口、多列条件）时用 ``sql``：它同样
+    只回结果，但逻辑由你写。写完先 ``limit`` 小一点看一眼，别一上来就 ``select *``。
 
     Args:
         path: 项目空间内的**相对**路径。
@@ -678,6 +685,7 @@ def query_asset(
         agg: ``group`` 的聚合方式，默认 ``count``。
         value: ``filter`` 要匹配的值。
         pattern: ``grep`` 的正则。
+        sql: ``op="sql"`` 时要跑的查询（表名 ``data``，列名即表头）。
         limit: 最多返回多少行/组（1~200，默认 20）。
         offset: ``slice`` 的起始行（从 0 开始）。
     """
@@ -703,6 +711,7 @@ def query_asset(
             agg=agg,
             value=value,
             pattern=pattern,
+            sql=sql,
             limit=limit,
             offset=offset,
         )

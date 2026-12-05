@@ -14,13 +14,13 @@
 正确的做法是让这段数据**根本不进上下文**：给模型一个确定性的查询口，它说"按地区
 把营收加总"，这里在进程里算完，只把结果表送回去。原始数据一个字节都不进历史。
 
-为什么不生成代码去跑（程序化工具调用的另一种形态）
-------------------------------------------------
-"让模型写一段处理逻辑、在沙箱里跑"能力更强，但代价是**在宿主上执行模型生成的代码**：
+为什么不直接执行模型写的程序
+------------------------------
+"让模型写一段处理逻辑、在沙箱里跑"能力最强，但代价是**在宿主上执行模型生成的代码**：
 需要容器、需要网络与文件系统隔离、需要超时与内存上限，而且一旦漏洞就等于把机器交出去。
-本项目已经有容器化的 MCP 沙箱（``sandbox.py``）承担"真的要跑外部程序"的场景；
-这里刻意只做**声明式**的五种操作（切片 / 统计 / 分组 / 过滤 / 文本检索），全部用
-标准库实现、不含 ``eval``：省下的那部分 token 不值得换一个任意代码执行面。
+本项目的分工是：**声明式 SQL 在这里跑**（见 ``run_sql``：模型写逻辑、sqlite 引擎执行、
+动作白名单只读、打断超时、结果截断），**真程序交给容器**（``sandbox.py`` 的 MCP 容器档，
+断网、只读根、丢能力、限进程与内存）。两者都不在宿主上 ``eval`` 任意代码。
 
 支持的数据形态
 --------------
@@ -35,6 +35,8 @@ import csv
 import io
 import json
 import re
+import sqlite3
+import time
 from typing import Any, Sequence
 
 from .steps import ToolContractError
@@ -43,7 +45,7 @@ __all__ = ["OPS", "QueryError", "run"]
 
 #: 支持的查询类型。写成别的值直接拒绝（不"猜一个最像的"：静默纠正会让模型以为
 #: 自己算的是统计，实际拿到的是前 20 行）。
-OPS = ("head", "slice", "stats", "group", "filter", "grep")
+OPS = ("head", "slice", "stats", "group", "filter", "grep", "sql")
 
 #: 允许的聚合方式。
 AGGS = ("count", "sum", "mean", "min", "max")
@@ -335,6 +337,146 @@ def _grep(rows: Sequence[dict[str, str]], *, pattern: str, limit: int) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 模型写逻辑：一条 SQL 在这张表上跑完
+#
+# 五种固定算子覆盖的是"常见问题"，一旦模型要的是别的东西（交集、环比、窗口、
+# 多列自定义条件）就无路可走 —— 它只能退回去把整份数据读进上下文，正是这一层要
+# 避免的。所以给一个真正的逻辑出口：模型写 SQL，引擎执行，原始数据仍然不进上下文。
+# 能力边界不靠"相信模型"，靠三层硬约束：
+#   ① 动作白名单（authorizer）：只允许 SELECT/READ/FUNCTION/RECURSIVE，ATTACH
+#      （能读别的文件）、PRAGMA、任何写操作一律拒绝；
+#   ② 时间上限：错误的自连接能把 5 万行变成 25 亿行，进度回调按墙钟打断；
+#   ③ 结果上限：行数与字符数都截断，且明说"还有更多"。
+# --------------------------------------------------------------------------- #
+#: 一条语句最多跑多久（秒）。超时由 sqlite 的进度回调打断。
+SQL_TIMEOUT_SECONDS = 2.0
+
+_MAX_SQL = 4000
+_MAX_COLUMNS = 40
+_MAX_CELL = 300
+
+#: 允许的 sqlite 动作（白名单）：只读、只查已经装好的那张表。
+_SQL_OK = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        sqlite3.SQLITE_RECURSIVE,
+    }
+)
+
+
+def _authorize(action, arg1, arg2, dbname, source) -> int:  # noqa: ANN001, ARG001
+    return sqlite3.SQLITE_OK if action in _SQL_OK else sqlite3.SQLITE_DENY
+
+
+def _install(conn: sqlite3.Connection, columns: Sequence[str], rows: Sequence[dict[str, str]]) -> None:
+    """把行装成 ``data`` 表。列全都能解析成数字才建成 NUMERIC，否则 TEXT。
+
+    按列而不是按单元格判类型：同一列里一半是数字一半是文字，说明这列不是数值列
+    （金额列里混进"暂无"很常见）；混着建会让 ``sum`` 安静地少算几行。
+    """
+    numeric = []
+    for c in columns:
+        values = [(row.get(c, "") or "").strip() for row in rows]
+        numeric.append(all(_num(v) is not None or not v for v in values))
+    defs = ", ".join(f'"{c}" {"NUMERIC" if n else "TEXT"}' for c, n in zip(columns, numeric))
+    conn.execute(f"CREATE TABLE data ({defs})")
+    placeholders = ", ".join("?" * len(columns))
+    payload = [
+        tuple(_num(row.get(c, "")) if n else (row.get(c, "") or "") for c, n in zip(columns, numeric))
+        for row in rows
+    ]
+    conn.executemany(f"INSERT INTO data VALUES ({placeholders})", payload)
+
+
+def _mixed(columns: Sequence[str], rows: Sequence[dict[str, str]]) -> list[tuple[str, str]]:
+    """找出"大部分是数字、但掺了非数字"的列，返回 (列名, 一个反例)。
+
+    这类列建成 NUMERIC 会把反例变成 NULL（``sum`` 静默少算），建成 TEXT 则
+    ``sum`` 把文字当 0（同样静默）。两种都不对，而在这里替模型"猜"更糟 ——
+    所以照 TEXT 建、并在结果下面点出来：要精确就先 ``where`` 掉那些行。
+    """
+    out: list[tuple[str, str]] = []
+    for c in columns:
+        values = [(row.get(c, "") or "").strip() for row in rows]
+        filled = [v for v in values if v]
+        bad = [v for v in filled if _num(v) is None]
+        if bad and len(bad) < len(filled):
+            out.append((c, bad[0]))
+    return out
+
+
+def run_sql(text: str, sql: str, *, limit: int = 20) -> str:
+    """在 ``data`` 表上跑一条只读 SQL，把**结果**返回（原文不进上下文）。"""
+    statement = (sql or "").strip()
+    while statement.endswith(";"):
+        statement = statement[:-1].rstrip()
+    if not statement:
+        raise QueryError("op='sql' 需要给 sql（一条 SELECT / WITH 查询）。")
+    if len(statement) > _MAX_SQL:
+        raise QueryError(f"sql 太长（{len(statement)} > {_MAX_SQL} 字符）：请只写这次要问的那一条。")
+    head = statement.split(None, 1)[0].lower()
+    if head not in ("select", "with"):
+        raise QueryError(
+            "这里只跑 SELECT / WITH 查询（只读）：表叫 `data`，列名见上一句。"
+            "改数据请用 write_file；要算新列就在 SELECT 里用表达式。"
+        )
+
+    kind, rows = _load(text)
+    if not rows:
+        return f"这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
+    columns = list(rows[0].keys())
+    if len(columns) > _MAX_COLUMNS:
+        raise QueryError(
+            f"这张表有 {len(columns)} 列，超过 {_MAX_COLUMNS}：先把要用的列切出来再查。"
+        )
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        _install(conn, columns, rows)
+        conn.set_authorizer(_authorize)
+        deadline = time.monotonic() + SQL_TIMEOUT_SECONDS
+        conn.set_progress_handler(
+            lambda: 1 if time.monotonic() > deadline else 0, 10_000
+        )
+        try:
+            cursor = conn.execute(statement)
+            fetched = cursor.fetchmany(limit + 1)
+            names = [str(item[0]) for item in (cursor.description or [])]
+        except sqlite3.OperationalError as e:
+            if "interrupted" in str(e).lower():
+                raise QueryError(
+                    f"这条 SQL 跑了超过 {SQL_TIMEOUT_SECONDS:g} 秒，已中止。"
+                    "多半是少了连接条件或范围太大：加 where / 先 group 再算。"
+                ) from e
+            raise QueryError(f"SQL 没跑通：{e}。表名 `data`，列名：{'、'.join(columns[:20])}。") from e
+        except sqlite3.Error as e:
+            raise QueryError(f"SQL 没跑通：{e}。表名 `data`，列名：{'、'.join(columns[:20])}。") from e
+    finally:
+        conn.close()
+
+    window = [
+        {name: _cell(value)[:_MAX_CELL] for name, value in zip(names, row)}
+        for row in fetched[:limit]
+    ]
+    more = len(fetched) > limit
+    body = _table(window, names, total=len(fetched))
+    tail = (
+        f"（命中{' 至少' if more else ''} {len(fetched)} 行，这里给前 {len(window)} 行；"
+        f"原文 {len(text)} 字符没有进上下文。）"
+    )
+    warning = ""
+    for name, example in _mixed(columns, rows):
+        if name.lower() in statement.lower():
+            warning += (
+                f"\n⚠️ 列 {name} 里混着非数字（例如 {example!r}）：这条查询里它按文本处理，"
+                "SUM/AVG 会把文字当 0。要精确就先 where 掉这类行，或先 filter 看一眼。"
+            )
+    return f"{body}\n{tail}{warning}"
+
+
+# --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
 def run(
@@ -346,6 +488,7 @@ def run(
     agg: str = "",
     value: str = "",
     pattern: str = "",
+    sql: str = "",
     limit: int = 20,
     offset: int = 0,
 ) -> str:
@@ -359,6 +502,9 @@ def run(
     kind, rows = _load(text)
     if not rows:
         return f"这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
+
+    if choice == "sql":
+        return run_sql(text, sql, limit=limit)
 
     if kind == "text" and choice in ("stats", "group", "filter"):
         raise QueryError(

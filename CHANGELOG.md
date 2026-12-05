@@ -17,7 +17,8 @@
 而历史每一轮都要重送 —— 读一份 5 万行 CSV 不是花一次钱，是之后每次调用都花一次，还要
 把用户原话挤出窗口。本次补的是"查询"而不是"读进来"：
 
-- 新增 `src/agents/assetquery.py` + `query_asset` 工具（随 `AGENT_WORKSPACE_DIR` 暴露，
+- 新增 `src/agents/assetquery.py` + `query_asset` 工具（`head`/`slice`/`stats`/`group`/
+  `filter`/`grep` 六种算子 + 只读 SQL；随 `AGENT_WORKSPACE_DIR` 暴露，
   与 `read_file`/`write_file` 同进退）：`head`/`slice`/`stats`/`group`/`filter`/`grep`，
   数据支持 CSV/TSV/JSON 对象数组/纯文本；在服务端算完，只回结果，并在返回值末尾明说
   「原文 N 字符没有进上下文」。拒绝都带出路（列出真实列名 / 说明纯文本只能 head·grep /
@@ -26,8 +27,13 @@
 - 工具裁剪新增 `agent_tool_select_chars_saved_total`（每次调用省下的字符数）——
   此前只有"裁了几个"，无法回答"到底省了多少"。`query_asset` 进 `keep`（裁掉查询口
   只留读写口，等于把模型推回"整份读进来"）。
-- **不做"模型生成处理代码再执行"**：那等于运行一个模型撰写的程序，围栏/审批/路径牢房
-  全部绕过去。这里选固定算子 —— 能力有限，但每个可审计、可测试。
+- `op="sql"`：模型写一条**只读 SQL**，数据装成 `data` 表由 sqlite 执行 —— 这是
+  「模型生成处理逻辑、agent 执行」的落地形态，但执行权留在引擎手里：动作白名单只放行
+  SELECT/READ/FUNCTION/RECURSIVE（`ATTACH`/`PRAGMA`/任何写操作一律拒绝）、2 秒墙钟上限、
+  行数与字符数截断。混合列（金额掺"暂无"）会额外提示，否则 `SUM` 静默当 0。
+- **不执行模型写的 Python**：那等于把模型撰写的程序放进宿主进程，围栏/审批/路径牢房
+  全部绕过去；真要跑任意程序，位置是 `sandbox.py` 的容器档（断网、只读根、丢能力、
+  限进程与内存），不是在宿主 `eval`。
 - ⚠️ `AGENT_TOOL_SELECT` 默认仍是 `off`：15 个工具实测 7800 字符（约 2600 token）/次（配了工作区三个文件工具是 10348），
   但可选工具只有 4 个，裁掉的收益与误裁风险（少一个专家）不成比例；建议先开 `keyword`
   观察一周再定。
