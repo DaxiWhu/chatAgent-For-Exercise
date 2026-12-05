@@ -26,7 +26,7 @@
 - `runner` 在非恢复分支接线；人工打回轮不判（那一轮的 prompt 还是原话，指令在意见里）。
 - 新增 `AGENT_TASK_SWITCH`（`off`/`note`，默认 `note`）与
   `AGENT_TASK_SWITCH_SIMILARITY`（`0.18`），播 `agent_task_switch_total{kind}` 与
-  `agent_task_switch_skipped_total{reason}`。
+  `agent_task_switch_skipped_total{reason="disabled"|"no_session"|"no_history"|"follow_up"}`。
 
 **验证**：`tests/test_agent_taskswitch.py` 24 条（判据矩阵、续做词、历史提取、开关、
 失败降级、端到端"提示真的进了模型输入"）；变异验证 4/4 被抓。

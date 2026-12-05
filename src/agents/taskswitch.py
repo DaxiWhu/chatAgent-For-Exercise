@@ -165,6 +165,13 @@ async def note_for(session_id: str, prompt: str, *, items: list[Any] | None = No
     if mode() == "off":
         observability.counter("agent_task_switch_skipped_total", reason="disabled")
         return ""
+    text = (prompt or "").strip()
+    # 便宜的先判：短句与续做词开头的句子根本不可能"换了任务"，而且它们是最常见的一类。
+    # 放在读历史之前，省掉每轮一次 ``session.get_items()``（那是一整份历史的读，
+    # 长会话上不便宜）。判据本身与 ``looks_new`` 同一份常量，不会两处漂移。
+    if len(text) < _MIN_CHARS or text.startswith(_CONTINUATION):
+        observability.counter("agent_task_switch_skipped_total", reason="follow_up")
+        return ""
     history = items
     if history is None:
         if not (session_id or "").strip():

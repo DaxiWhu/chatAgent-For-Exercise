@@ -424,7 +424,8 @@ Jaccard 相似度；三道闸都满足才算"疑似换任务"——原话够长�
 
 怎么确认生效：`agent_task_switch_total` 持续偏高但用户反馈"它还是接着上一件事做"⇒ 阈值偏高
 或续做词不够；`agent_task_switch_skipped_total{reason="no_session"}` 一直涨 ⇒ 没配会话后端，
-这个检测等于没开；`{reason="disabled"}` 涨 ⇒ 有人把它关了。
+这个检测等于没开；`{reason="disabled"}` 涨 ⇒ 有人把它关了；`{reason="follow_up"}`
+是正常的大头（短句与续做句在**读历史之前**就否掉了，省一次整份历史读）。
 
 ### 五之三、MCP 外部工具（默认关，2026-10-23 新增）
 

@@ -178,6 +178,18 @@ def test_a_continuation_returns_nothing_and_counts_nothing(sink):
     assert sink.values("agent_task_switch_total") == []
 
 
+def test_a_follow_up_does_not_even_read_the_history(sink, monkeypatch):
+    """短句/续做词在**读历史之前**就该被否掉 —— 每轮一次整份历史读，长会话上不便宜。"""
+    from src.agents import session as session_store
+
+    def boom(session_id):
+        raise AssertionError("续做句不该触发历史读")
+
+    monkeypatch.setattr(session_store, "load_items", boom)
+    assert asyncio.run(taskswitch.note_for("s1", "继续")) == ""
+    assert sink.values("agent_task_switch_skipped_total") == [{"reason": "follow_up", "amount": 1}]
+
+
 def test_reading_the_session_failure_only_means_no_hint(monkeypatch):
     def boom(session_id):
         raise RuntimeError("库挂了")
