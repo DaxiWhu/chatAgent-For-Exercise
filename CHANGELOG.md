@@ -11,6 +11,32 @@
 
 ## [Unreleased]
 
+### 新增 — 一次运行的步骤账本：`trace` 事件 + 两条过程指标告警（2026-12-05）
+
+**问题**：线上只能看到"这次成了没有"（`agent_runs_total`）与**跨运行**的工具聚合
+（`agent_tool_result_total`），无法回答"这一次到底走了哪几步"。排查时看到 3 次 `bad_args`，
+分不清是同一轮连撞三次还是三轮各一次 —— 处置方向完全不同。外部 tracing（Langfuse /
+LangSmith）能补，但它是可选项、默认一个都不配。
+
+**改法**：
+
+- 新增 `trace` SSE 事件（`task_outcome` 之后、`done` 之前）：`steps_total`、`exit_reason`、
+  尾部 40 条 `{seq, tool, status, reason, ms}`；本轮有计划时附 `plan`
+  `{steps, done, blocked, revisions, closed}`（`revisions` 是**运行内**口径，补上
+  `agent_plan_total{action="revised"}` 这个全局速率答不了的问题）。
+- 刻意不下发工具结果正文、参数摘要与 `call_id`：前两个可能把用户材料带出日志边界，
+  后一个对排查没用。原文的去处是日志与外部 tracing，两者不冲突（"因果树"与"账本"）。
+- 没走任何工具的运行不发这条事件。
+- `deploy/monitoring/alerts.yml` 新增 `AgentPlanChurnHigh`（计划修改次数 ÷ 运行数 > 0.3）
+  与 `AgentRevertUnavailable`（想撤回但动作不可逆 > 0），RUNBOOK 补两节，
+  `PRODUCTION_CONFIG.md` 计数 68 → 70 并说明两条的判据。
+
+**边界（为什么不是"补一个 eval 脚本"）**：线下长任务回归本来就有
+（`scripts/eval_longrun.py`：完成率 / 部分率 / 兜底率 / 偏离率 / 打转率 / 卡住率 /
+步数 / token / 耗时，带 `--baseline` 退化判定）。这次补的是**线上按 run 的那一层**——
+两者不可互替：benchmark 的偏离率是"这一批任务里有多少跑偏"，`trace` 是"这一次运行第 5 步
+为什么重试"。
+
 ### 新增 — 多轮任务切换：同一会话里换了需求时，别接着旧目标干（2026-12-05）
 
 **问题**：用户中途换了一件事，模型按上一轮的目标继续收尾（甚至去补完旧计划剩下的步骤），

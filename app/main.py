@@ -2084,6 +2084,67 @@ def _record_agent_metrics(stats: dict, has_guardrail: str = "") -> None:
         metrics.inc("agent_guardrail_trips_total", guardrail=str(has_guardrail))
 
 
+#: 步骤账本一次最多下发多少条（取尾部）。为什么要有上限：长任务的步骤数无界，
+#: 而这条事件是给**排查**用的，不是给仪表盘画图 —— 40 条足以覆盖"最近在干什么"，
+#: 更早的动作本来也早被历史压缩吃掉了（模型自己都看不到）。
+_TRACE_STEPS_MAX = 40
+
+
+def _run_trace(context, outcome) -> dict:
+    """把一次运行的**每一步**收敛成可下发、可回放的账本（``trace`` 事件）。
+
+    为什么需要它（而不是"接个 tracing 就有了"）
+    ------------------------------------------
+    Langfuse / LangSmith 是可选的，**默认一个都不配**（``app/tracing.py`` 会显式
+    把 SDK 的 tracing 关掉）。关着的时候，一次线上运行会留下：结局
+    （``agent_runs_total``）、每个工具的聚合计数（``agent_tool_result_total``）、
+    耗时直方图 —— 但**没有一条能把它们串回"这一次运行到底走了哪几步"**。于是排查
+    只能靠猜：看到 3 次 bad_args，分不清是同一轮里连撞三次、还是三轮各一次。
+
+    这条事件补的就是"按 run 串起来"的那根线。字段刻意只给**有限取值**与数字：
+    工具名、状态、失败档位、耗时、计划完成度、退出原因。
+
+    ⚠️ **不下发** ``detail`` / ``fingerprint`` / ``call_id``：
+      · ``detail`` 是工具结果的前若干字符（可能含用户材料原文、知识库片段）；
+      · ``fingerprint`` 是参数摘要，能反推出用户输入；
+      · ``call_id`` 是上游生成的不透明串，对排查没用，还会让人误以为能拿它查别处。
+    排查要的是"哪一步、什么状态、多久"，不是原文 —— 原文的去处是日志与外部 tracing。
+
+    返回空 dict 表示"这次没有可下发的东西"（步骤记录被关掉 / 这次一步都没走），
+    调用方据此跳过整条事件。
+    """
+    steps = getattr(getattr(context, "steps", None), "steps", None) or []
+    if not steps:
+        return {}
+    payload: dict = {
+        "steps_total": len(steps),
+        "exit_reason": getattr(outcome, "exit_reason", "") or "",
+        "steps": [
+            {
+                "seq": step.seq,
+                "tool": step.tool,
+                "status": step.status,
+                "reason": step.reason,
+                "ms": round(float(step.duration) * 1000),
+            }
+            for step in steps[-_TRACE_STEPS_MAX:]
+        ],
+    }
+    plan_obj = getattr(context, "plan", None)
+    if plan_obj is not None:
+        counts = plan_obj.counts()
+        payload["plan"] = {
+            "steps": len(plan_obj.steps),
+            "done": counts["done"],
+            "blocked": counts["blocked"],
+            # 修订次数是"计划修改次数"的**运行内**口径：指标
+            # `agent_plan_total{action="revised"}` 是全局速率，答不了"这一次改了几回"。
+            "revisions": int(getattr(getattr(context, "plan_review", None), "revisions", 0)),
+            "closed": plan_obj.closed(),
+        }
+    return payload
+
+
 def _maybe_sample_quality(text: str, context: str) -> None:
     """按采样率对**本轮产出**跑一遍离线判据，把线上幻觉率变成指标。
 
@@ -3021,6 +3082,14 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                 "accomplished": list(verdict.accomplished) if verdict is not None else [],
                 "unfinished": list(verdict.unfinished) if verdict is not None else [],
             }))
+
+        # ---- 步骤账本（`trace`）：这次运行到底走了哪几步（排查用）----
+        # 放在 task_outcome 之后、收尾事件之前：失败与半成品也要能看到走到哪一步；
+        # 而 `done` 是**无 data** 的终止帧（口径见 tests/test_e2e_sse_parse.py），
+        # 不能往它身上加字段 —— 新增独立事件才是向后兼容的做法。
+        trace = _run_trace(context, outcome)
+        if trace:
+            yield _record(_sse_json("trace", trace))
 
         if awaiting_review:
             item = {

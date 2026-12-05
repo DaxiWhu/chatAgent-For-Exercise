@@ -153,7 +153,7 @@ pytest tests/ -q
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/v1/chat` | SSE 流式对话。事件：`token` 增量文本、`plan` 计划步骤变化（仅本轮用过 `update_plan` 时才有，payload = 整份计划）、`citations` 引用、`need_review` 需人工审核、`budget_exceeded` 超 token 预算、`timeout` 超请求总时限（终止性，其后无 `done`）、`stopped` 被用户停止（终止性，其后无 `done`）、`done` 结束、`error` 异常 |
+| POST | `/v1/chat` | SSE 流式对话。事件：`token` 增量文本、`plan` 计划步骤变化（仅本轮用过 `update_plan` 时才有，payload = 整份计划）、`trace` **这一次运行的步骤账本**（`tool` 调用序列 + 计划完成度，排查用）、`citations` 引用、`need_review` 需人工审核、`budget_exceeded` 超 token 预算、`timeout` 超请求总时限（终止性，其后无 `done`）、`stopped` 被用户停止（终止性，其后无 `done`）、`done` 结束、`error` 异常 |
 | POST | `/v1/chat/resume` | **续跑停在审批上的运行**（SSE，事件同 `/v1/chat`）。body：`{thread_id}`。⚠️ 当前**恒回 409**：官方只在「产生 interruption」时给可恢复现场，而本项目唯一的中断点就是交付审批 ⇒ 那就该走 `/v1/review`；断流 / 超时那一类没有现场（官方明确写明留给应用自己），如实回 409 并指路「重发消息」 |
 | GET | `/v1/sessions/{thread_id}` | **会话状态快照**。纯读、幂等，返回 `status` / `resumable` / `draft` / `messages` / `citations` / `pending_review` |
 | POST | `/v1/sessions/{thread_id}/messages` | **任务执行中补一句话**（不触发运行、不占配额、无 SSE）。body：`{message}`。生效时机：本次运行的下一次模型调用 → 下一个 agent 节点 → 下一轮。支持 `Idempotency-Key`（重试不会写两遍）。会话后端不可用时 503（那份补充存不下来） |
@@ -1024,6 +1024,28 @@ schedule / dispatch 触发，不进 PR）。退出码分两种语义：手动跑
 实时推给前端；审批中断恢复时计划随快照带走（否则恢复后计划静默失效）；反思检查点把
 「已完成 x/y」写进证据（旁路评估器据此判它有没有在假报进度）；兜底的部分结果会先把
 计划里没收尾的步骤列出来。
+
+### 步骤账本：一次运行到底走了哪几步（`trace` 事件）
+
+线上排查最常见的一句话是「这次怎么跑成这样」——而默认配置下手里**没有能回答它的东西**：
+`agent_runs_total` 只给结局，`agent_tool_result_total` 是**跨运行**的聚合，耗时是直方图。
+看到 3 次 `bad_args`，分不清是同一轮连撞三次、还是三轮各一次，处置方向完全不同。
+
+`trace` 事件补的就是「按 run 串起来」的那根线，在 `task_outcome` 之后、`done` 之前下发：
+
+```json
+{"steps_total": 7, "exit_reason": "accomplished",
+ "steps": [{"seq": 1, "tool": "research", "status": "ok", "reason": "", "ms": 1830}],
+ "plan": {"steps": 4, "done": 3, "blocked": 1, "revisions": 1, "closed": false}}
+```
+
+- 只给尾部 40 条（`steps_total` 是全量）：更长前缀本来也早被历史压缩吃掉了。
+- `plan` 段**运行内**回放「计划修改次数」与完成度 —— 指标
+  `agent_plan_total{action="revised"}` 是全局速率，答不了"这一次改了几回"。
+- 刻意**不含**工具结果正文、参数摘要、`call_id`：前两个可能把用户材料带出日志边界，
+  后一个对排查没用。要原文请开 Langfuse / LangSmith（`--send` 验过的 `scripts/trace_probe.py`），
+  两者不冲突：外部 tracing 记"因果树"，这条事件记"可回放的账本"。
+- 没走任何工具的运行不发这条事件（没有可回放的东西，不是丢了）。
 
 ### 模型多给了参数：不再静默丢掉
 

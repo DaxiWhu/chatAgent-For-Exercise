@@ -1176,6 +1176,45 @@ groups:
           description: "模型在同一类问题上被提醒过一次之后仍然重复，机制已经把出问题那一步（及其之后的动作）从模型输入里撤掉，让它回到那一步之前重新决定。这**不是**失败 —— 大多数被撤回的运行最后仍能正常交付；但频率上升说明提示词或工具的输出没有把「这条路走不通」传达清楚。problem 标签区分 loop（原地打转）/ stuck（反复失败）/ off_track（偏离目标）。"
           runbook: "1) 先确认闸门是开着的（`AGENT_MULTISTEP_GUARD=1`）；关着时这条序列不存在，别按「没告警=没问题」理解。2) 看 problem 标签：loop ⇒ 查 `agent_action_repeats_total` 与 `agent_action_oscillation_total` 是哪个工具在被反复调用，再看该工具的返回内容是否让模型看不出「没结果」；stuck ⇒ 查 `agent_tool_result_total{status=\"failed\"}` 里同工具的失败档位（bad_args 改描述、error 查实现、timeout 查预算）；off_track ⇒ 查该 agent 的 instructions 里任务边界是否清楚。3) 若同时出现 AgentGuardStopFrequent，说明撤回也没能纠正 ⇒ 按那条的步骤先处置。4) 恢复判据：该序列停止增长。"
 
+      - alert: AgentPlanChurnHigh
+        # ★ "计划修改次数"的线上口径：每多少次运行改一次计划。
+        #   为什么不用 `rate(agent_plan_total{action=...})` 直接比绝对数：运行的量本身
+        #   在变（白天多、夜里少），绝对数会把"业务变忙"读成"计划变差"。比成比率
+        #   之后，"每 10 次运行改 3 次以上计划"才是能力问题。
+        # ⚠️ 前提：用不用计划由**模型自己决定**（没有开关）。开着这条序列但一直为 0，
+        #   可能是"模型觉得任务都短"——那不是异常；要确认覆盖率看 `agent_plan_total
+        #   {action="declared"}`。
+        # 高值的三种成因，改法完全不同：① 计划写得太粗（每步没有可核对的结果）⇒ 改
+        #   instructions；② 任务本身在变（用户中途加需求）⇒ 看 `agent_task_switch_total`；
+        #   ③ 监督模型太挑剔 ⇒ 看 `agent_plan_review_total{result="reject"}` 与显式修订原因。
+        expr: |
+          rate(agent_plan_total{action="revised"}[30m])
+          / clamp_min(rate(agent_runs_total[30m]), 0.001) > 0.3
+        for: 15m
+        labels:
+          category: agent
+          severity: warning
+        annotations:
+          summary: "计划修改频率偏高（近 30 分钟平均每次运行改 {{ $value }} 次计划）"
+          description: "开局写下的计划被改得太勤 —— 每 10 次运行里改了 3 次以上。计划的价值在于「先想清楚再动手」：改得越勤，说明第一步就没想清楚，后面的每一步都在还这笔债。注意 `agent_plan_total{action=declared}` 只数**新写的**计划，`revised` 数是**已开始的计划被改动**，两者之比才是这里要看的量。"
+          runbook: "1) 先看 `agent_plan_total{action=declared}`：如果 declared 也很高，说明模型在频繁重开计划，查 instructions 里是不是给了「遇到不确定就重新规划」的暗示。2) 看 `agent_plan_revision_total{decision=forced}`：静默策略开着的环境里，单次改动会被自动拒绝并要求写原因，所以 forced 高 = 模型在试探约束。3) 看 `agent_plan_rejected_total{reason=too_many_revisions}`：到上限后仍在改 ⇒ 这个任务真的不适合计划，或计划被拆成了过多步。4) 与 `agent_task_switch_total{kind=suspected}` 对照：如果同涨，是用户换了需求，不是模型的问题。5) 恢复判据：比率回到 0.3 以下并稳定。"
+
+      - alert: AgentRevertUnavailable
+        # ★ 第 2 级想撤回、但动作不可逆（deliver / generate_image）—— 只能停。
+        #   与 AgentRevertFrequent 的分工：那条数「机制真的撤回了」，这条数「根本没辙」。
+        #   后者每发生一次 = 一次用户拿到半成品 + 一次转人工，所以判据是"有发生"。
+        #   改造前这类停止被归成 SYSTEM（机制故障），值班的人会去翻代码；现在归
+        #   BUSINESS（产物不可逆，需要人看）。看到这条该去审核队列，而不是查栈。
+        expr: increase(agent_revert_unavailable_total[30m]) > 0
+        for: 5m
+        labels:
+          category: agent
+          severity: warning
+        annotations:
+          summary: "长任务被不可逆动作卡住，只能转人工（近 30 分钟 {{ $value }} 次，tool={{ $labels.tool }}）"
+          description: "监督已经判定方向错了，但那一步是发消息/出图这类收不回的动作 —— 撤不回来，也没法假装没发生，于是停下来把已完成的部分交给用户、按业务问题转人工。tool 标签指出卡在哪个动作：deliver 居多说明「交付前那一判」太晚（该在计划里把验收标准写紧），generate_image 居多说明出图环节缺少事前的目标对照。"
+          runbook: "1) 确认是不是真不可逆：`deliver` 已经调用过出口、审核队列会有一条待处理；`generate_image` 的图已经在资产目录里。不要试图「撤销」，撤销的定义在这里是「让模型重想」而不是「删除产物」。2) 看同时段的 `agent_reflections_total{trigger=delivery,verdict=off_track}`：交付判说偏离 ⇒ 说明产出确实不达标，走人工修改而不是重跑。3) 反复出现同一 tool 时，回头改该 agent 的 instructions：把「先对齐再交付」写成显式步骤（例如先用计划工具把验收标准写下来再动手）。4) 恢复判据：该序列 30 分钟内不再增长。"
+
       - alert: AgentGuardStopFrequent
         # ★ 第 3 级（刹车）发生过 —— "机制已经放弃让模型自己改"。
         #   判据是"有发生"而不是速率：它是**终止性**事件，一次就意味着一次运行被

@@ -1222,6 +1222,59 @@ curl -s --noproxy '*' localhost:8000/metrics | grep agent_action_oscillation_tot
 恢复判据：该序列停止增长。若同时出现 `AgentGuardStopFrequent`，说明撤回也没纠正 ⇒
 先按那一条处置（那边是"机制已经放弃"）。
 
+#### `AgentPlanChurnHigh`（warning，15m）—— 计划被改得太勤
+（`rate(agent_plan_total{action="revised"}[30m]) / clamp_min(rate(agent_runs_total[30m]), 0.001) > 0.3`）
+
+"计划修改次数"的线上读数：**近 30 分钟里，平均每次运行改了几次计划**。理想值接近 0：
+开局写下的计划应当撑到结束。比率高说明第一步就没想清楚，后面每一步都在还这笔债。
+
+> ⚠️ 用不用计划由**模型自己决定**（没有开关）。这条序列一直为 0 可能是"这阵子的任务都短"，
+> 不一定是异常；要看覆盖率请对照 `agent_plan_total{action="declared"}`。
+
+```bash
+curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_plan_total'
+curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_plan_revision_total'
+curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_plan_rejected_total'
+curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_task_switch_total'
+```
+
+- `declared` 与 `revised` 同涨 ⇒ 模型在频繁**重开**计划（不是改，是弃）。查 instructions
+  里有没有「不确定就重新规划」的暗示；正常行为是「改」，不是「重开」。
+- `agent_plan_revision_total{decision="forced"}` 高 ⇒ 静默策略开着时，单次改动会被自动拒绝
+  并要求写原因，模型在试探约束边界。
+- `agent_plan_rejected_total{reason="too_many_revisions"}` 高 ⇒ 到上限后还在改：这个任务
+  要么真的不适合计划，要么被拆成了过多步（复盘时看计划的步数与步均动作数）。
+- 与 `agent_task_switch_total{kind="suspected"}` 同涨 ⇒ 是用户换了需求，不是模型的问题。
+
+恢复判据：比率回到 0.3 以下并稳定。**不要**为了让数字好看去把每轮修订上限
+（默认 5 次）调大——那只是把同一种病拖到更晚才发作。
+
+#### `AgentRevertUnavailable`（warning，5m）—— 想撤回，但这一步收不回来
+（`increase(agent_revert_unavailable_total[30m]) > 0`）
+
+第 2 级判定"方向错了"，准备把那一步撤掉，但动作本身不可逆（`deliver` 已经发出去、
+`generate_image` 的图已经落盘）—— 撤不回来，也不能假装没发生，于是停下来：已完成的部分
+照交，按**业务问题**转人工（不再报成机制故障）。
+
+与 `AgentRevertFrequent` 的分工：那条数"机制真的撤回了"（且多数被救回来），这条数
+"根本没辙"（每发生一次就是一次半成品 + 一次人工）。
+
+```bash
+curl -s --noproxy '*' localhost:8000/metrics | grep agent_revert_unavailable_total
+curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_reflections_total'
+curl -s --noproxy '*' localhost:8000/metrics | grep agent_fallback_total
+```
+
+- 看 `tool` 标签：`deliver` 居多 ⇒ "交付前那一判"太晚，该在计划里把验收标准写紧；
+  `generate_image` 居多 ⇒ 出图环节缺少事前的目标对照（先判"要不要这张图"再出图）。
+- 对照 `agent_reflections_total{trigger="delivery",verdict="off_track"}`：若同涨，
+  说明产出确实不达标 ⇒ 走人工修改，不要重跑（重跑大概率还是同一份产出）。
+- `agent_fallback_total{reason="unrevertable"}` 是它的结局口径（业务类转人工），
+  不应该和 `agent_fallback_total{reason="guard_stop"}` 混在一起看。
+
+恢复判据：该序列 30 分钟内不再增长。反复出现时改 instructions 里的"先对齐再交付"，
+而不是试图给不可逆动作补撤回能力（那个方向已经明确做过取舍：不删用户已见的产物）。
+
 #### `AgentGuardStopFrequent`（warning，1m）—— 刹车了，这次运行被中断
 （`increase(agent_recovery_level_total{level="3"}[30m]) > 0`）
 
