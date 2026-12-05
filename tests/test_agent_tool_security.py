@@ -373,6 +373,7 @@ def test_workspace_tools_stay_hidden_until_a_root_is_configured(monkeypatch):
     assert tools.workspace_tools() == []
     monkeypatch.setenv("AGENT_WORKSPACE_DIR", ".")
     assert [t.name for t in tools.workspace_tools()] == [
+        "list_data",
         "read_file",
         "write_file",
         "query_asset",

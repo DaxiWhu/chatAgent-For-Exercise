@@ -542,6 +542,13 @@ _FILE_RETURN_LIMIT = 20000
 """
 
 
+#: 查询结果缓存：同一份文件、同一条查询在**一个进程内**只算一次。
+#: 键里带 ``mtime_ns`` 与文件大小 —— 文件一改，键就变，旧结果自然失效；
+#: 不设 TTL 是因为没有"同一路径、同一大小、同一修改时间但内容不同"的正常情况。
+_QUERY_CACHE: dict[tuple, str] = {}
+_QUERY_CACHE_MAX = 32
+
+
 def _project_workspace() -> workspace.Workspace | None:
     """本次运行的项目工作区；未配置时返回 ``None``（= 工具不暴露）。"""
     root = env_str("AGENT_WORKSPACE_DIR", "")
@@ -559,7 +566,43 @@ def workspace_tools() -> list[Any]:
     由 ``frontline`` 在装配时调用：未配置就**不出现**在 ``tools=[...]`` 里，
     模型看不到、也不会为它多花一次决策。
     """
-    return [read_file, write_file, query_asset] if _project_workspace() is not None else []
+    return (
+        [list_data, read_file, write_file, query_asset]
+        if _project_workspace() is not None
+        else []
+    )
+
+
+@function_tool(failure_error_function=tool_error_handler("list_data"))
+@_isolated("list_data")
+def list_data(ctx: RunContextWrapper[TaskContext], prefix: str = "") -> str:
+    """列出项目空间里有哪些文件（路径、字节数、修改时间）。
+
+    先看清单再决定查哪个文件 —— 不知道有什么，就只能猜文件名，而猜错一次
+    就浪费一轮。它是一个目录视图，不读文件内容，几行就能回完。
+
+    列出来的都是**这里真的能打开**的文件：凭据类文件、密钥、``.backup`` 不出现。
+
+    Args:
+        prefix: 只看某个子目录（相对路径，可留空看全部）。
+    """
+    ws = _project_workspace()
+    if ws is None:
+        raise ToolContractError(
+            "项目空间读写没有启用（AGENT_WORKSPACE_DIR 为空）：list_data 不可用。"
+        )
+    entries = ws.list(prefix, limit=200)
+    if not entries:
+        where = f"{prefix} 下" if (prefix or "").strip() else "工作区里"
+        return f"{where}没有文件。"
+    lines = ["路径\t字节\t修改时间"]
+    for rel, size, mtime in entries:
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+        lines.append(f"{rel}\t{size}\t{stamp}")
+    if len(entries) >= 200:
+        lines.append("…（只列了前 200 个；用 prefix 缩小范围。）")
+    lines.append("（表格类文件（csv/xlsx/json）不要整份 read_file：先 query_asset describe/head。）")
+    return "\n".join(lines)
 
 
 @function_tool(failure_error_function=tool_error_handler("read_file"))
@@ -644,6 +687,7 @@ def query_asset(
     ctx: RunContextWrapper[TaskContext],
     path: str,
     op: str = "head",
+    sheet: str = "",
     column: str = "",
     by: str = "",
     agg: str = "",
@@ -659,8 +703,11 @@ def query_asset(
     读一份 10 万行的 CSV 不是花一次钱，而是**之后每一次调用都花一次**。用这个工具
     让数据在进程里算完，只把"答案"送回来（合计、分组表、命中的几行）。
 
-    支持的数据：CSV/TSV（自动识别分隔符与表头）、JSON 对象数组、纯文本（按行）。
+    支持的数据：CSV/TSV（自动识别分隔符与表头）、Excel（``.xlsx``/``.xlsm``，首行
+    当表头）、JSON 对象数组、纯文本（按行）。不确定结构就先 ``describe``。
+
     操作：
+      · ``describe`` —— 列名 / 类型 / 非空率 / 示例（**第一次碰一个文件先看它**）
       · ``head`` —— 前 N 行（先看一眼结构时用）
       · ``slice`` —— 第 ``offset`` 行起 N 行
       · ``stats`` —— 某一列的 合计 / 均值 / 最小 / 最大（要 ``column``）
@@ -671,15 +718,19 @@ def query_asset(
         ``data`` 的表，列名就是表头。任意分组/窗口/自定义条件都走这条；只允许
         SELECT / WITH，能读别的文件、改数据、读元数据的语句一律拒绝，超过 2 秒中止
 
-    什么时候别用它：不确定文件长什么样时先用它 ``head``，**不要**先用 ``read_file``
-    把整份读进来 —— 那次读入会把后面每一轮的上下文都撑大。
+    什么时候别用它：不确定文件长什么样时先用它 ``describe``/``head``，**不要**先用
+    ``read_file`` 把整份读进来 —— 那次读入会把后面每一轮的上下文都撑大。
 
     要算的东西用固定算子表达不了（交集、环比、窗口、多列条件）时用 ``sql``：它同样
     只回结果，但逻辑由你写。写完先 ``limit`` 小一点看一眼，别一上来就 ``select *``。
 
+    同一个文件、同一条查询在一次进程里会直接复用上次结果（键含文件大小与修改时间，
+    文件一变就失效），重复问不会重复计算。
+
     Args:
         path: 项目空间内的**相对**路径。
         op: 操作名，默认 ``head``。
+        sheet: 只对 Excel 有效：工作表名（留空取第一个）。
         column: 要统计/聚合/过滤的列名（大小写不敏感）。
         by: ``group`` 的分组列名。
         agg: ``group`` 的聚合方式，默认 ``count``。
@@ -695,13 +746,47 @@ def query_asset(
             "项目空间读写没有启用（AGENT_WORKSPACE_DIR 为空）：query_asset 不可用。"
         )
     rel = (path or "").strip()
-    text = ws.read(rel)
+    chosen = (op or "head").strip().lower()
+    target = ws.path(rel)
+    try:
+        stat = target.stat()
+    except OSError:
+        stat = None
+
+    key: tuple | None = None
+    if stat is not None:
+        key = (
+            rel,
+            stat.st_mtime_ns,
+            stat.st_size,
+            chosen,
+            sheet,
+            column,
+            by,
+            agg,
+            value,
+            pattern,
+            sql,
+            limit,
+            offset,
+        )
+        cached = _QUERY_CACHE.get(key)
+        if cached is not None:
+            observability.counter("agent_asset_query_cache_hits_total")
+            return cached
+
+    note = ""
+    if Path(rel).suffix.lower() in (".xlsx", ".xlsm"):
+        raw = ws.read_bytes(rel, limit=assetquery.MAX_FILE_BYTES)
+        text, sheet_name, rows_n, cols_n = assetquery.xlsx_to_text(raw, sheet=sheet)
+        note = f"（Excel 工作表 {sheet_name!r}：{rows_n} 行 × {cols_n} 列，首行当表头）\n"
+    else:
+        text = ws.read(rel)
     if len(text) > assetquery.MAX_FILE_BYTES:
         raise ToolContractError(
             f"{rel} 太大（{len(text)} 字符 > {assetquery.MAX_FILE_BYTES}）："
             "这不是查询该解决的问题。先确认是不是拿错了文件，或让使用者先切分。"
         )
-    chosen = (op or "head").strip().lower()
     try:
         out = assetquery.run(
             text,
@@ -722,7 +807,15 @@ def query_asset(
     observability.counter("agent_asset_query_total", op=chosen, result="ok")
     if saved:
         observability.counter("agent_asset_query_chars_saved_total", amount=saved)
-    return f"{out}\n（原文 {len(text)} 字符没有进上下文，本次只返回 {len(out)} 字符。）"
+    result = (
+        f"{note}{out}\n"
+        f"（原文 {len(text)} 字符没有进上下文，本次只返回 {len(out)} 字符。）"
+    )
+    if key is not None:
+        if len(_QUERY_CACHE) >= _QUERY_CACHE_MAX:
+            _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)))
+        _QUERY_CACHE[key] = result
+    return result
 
 
 # --------------------------------------------------------------------------- #

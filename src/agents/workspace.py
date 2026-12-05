@@ -140,6 +140,66 @@ class Workspace:
         except UnicodeDecodeError as e:
             raise WorkspaceError(f"{rel} 不是 UTF-8 文本（可能二进制），无法当正文读取。") from e
 
+    def read_bytes(self, rel: str, *, limit: int | None = None) -> bytes:
+        """读取原始字节（``.xlsx`` 这类二进制表格用）。
+
+        走同一条路径检查；``limit`` 给了就先看大小再读 —— 先 stat 再决定要不要
+        把整份拉进内存，比"读进来再发现太大"少一次几十 MB 的分配。
+        """
+        target = self.path(rel)
+        if not target.is_file():
+            raise WorkspaceError(f"没有这个文件：{rel}（工作区 {self.root}）")
+        if limit is not None and target.stat().st_size > limit:
+            raise WorkspaceError(
+                f"{rel} 有 {target.stat().st_size} 字节，超过 {limit} 字节上限。"
+            )
+        return target.read_bytes()
+
+    def list(self, prefix: str = "", *, limit: int = 200) -> list[tuple[str, int, float]]:
+        """列出工作区内的文件 → ``[(相对路径, 字节数, 修改时间)]``。
+
+        只列**真的能被这里打开**的东西：``.backup``、凭据类文件名、密钥后缀、
+        符号链接一律不出现 —— 清单里放一个打不开的文件，模型会照着它一遍遍试。
+        """
+        raw = (prefix or "").strip().replace("\\", "/").strip("/")
+        start = self.root
+        if raw:
+            self._reject_sensitive(Path(raw).parts)
+            start = self.path(raw)
+            if not start.exists():
+                raise WorkspaceError(f"没有这个路径：{prefix}（工作区 {self.root}）")
+        if start.is_file():
+            st = start.stat()
+            return [(raw, st.st_size, st.st_mtime)]
+
+        found: list[tuple[str, int, float]] = []
+        for dirpath, dirnames, filenames in os.walk(start):
+            dirnames[:] = sorted(
+                d for d in dirnames if d != ".backup" and d.lower() not in DENY_PARTS
+            )
+            for name in sorted(filenames):
+                target = Path(dirpath) / name
+                if self._listed_sensitive(name) or target.is_symlink():
+                    continue
+                try:
+                    st = target.stat()
+                    rel = target.relative_to(self.root).as_posix()
+                except (OSError, ValueError):
+                    continue
+                found.append((rel, st.st_size, st.st_mtime))
+                if len(found) >= limit:
+                    return found
+        return found
+
+    @staticmethod
+    def _listed_sensitive(name: str) -> bool:
+        lowered = name.lower()
+        return (
+            lowered in DENY_NAMES
+            or lowered.startswith(".env.")
+            or lowered.endswith(DENY_SUFFIXES)
+        )
+
     # ------------------------------------------------------------------ #
     # 写
     # ------------------------------------------------------------------ #

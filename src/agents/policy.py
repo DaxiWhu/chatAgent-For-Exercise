@@ -53,6 +53,7 @@ CAPABILITIES: dict[str, tuple[str, ...]] = {
     # 用同一条权限做两件风险不同的事。
     "read_file": ("fs.read:workspace",),
     "query_asset": ("fs.read:workspace",),
+    "list_data": ("fs.read:workspace",),
     "write_file": ("fs.write:workspace",),
     "kb_search": ("kb.read:tenant",),
     "remember": ("memory.write:tenant",),

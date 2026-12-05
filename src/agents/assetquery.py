@@ -41,11 +41,11 @@ from typing import Any, Sequence
 
 from .steps import ToolContractError
 
-__all__ = ["OPS", "QueryError", "run"]
+__all__ = ["OPS", "QueryError", "describe", "run", "xlsx_to_text"]
 
 #: 支持的查询类型。写成别的值直接拒绝（不"猜一个最像的"：静默纠正会让模型以为
 #: 自己算的是统计，实际拿到的是前 20 行）。
-OPS = ("head", "slice", "stats", "group", "filter", "grep", "sql")
+OPS = ("describe", "head", "slice", "stats", "group", "filter", "grep", "sql")
 
 #: 允许的聚合方式。
 AGGS = ("count", "sum", "mean", "min", "max")
@@ -159,6 +159,93 @@ def _load_csv(text: str) -> list[dict[str, str]] | None:
     if not rows:
         return None
     return rows
+
+
+_XLSX_SUFFIXES = (".xlsx", ".xlsm")
+
+
+def xlsx_to_text(data: bytes, *, sheet: str = "") -> tuple[str, str, int, int]:
+    """把 Excel 的一个工作表转成 CSV 文本 → ``(文本, 工作表名, 数据行数, 列数)``。
+
+    约定**首行当表头**。业务表几乎都有表头，而把第一行数据当表头会让那一行
+    永远消失；没有表头的表请让使用者先加一行。
+
+    表头做两处补齐：空格子补成 ``列N``、重名加后缀。Excel 里合并单元格与空表头
+    很常见，而"表头有空格/重名"会被后面的 CSV 解析判成"不是表格"、退回纯文本，
+    于是 ``stats`` / ``group`` 全部失效 —— 那是最难查的一类退化。
+    """
+    try:
+        from openpyxl import load_workbook
+    except ImportError as e:  # pragma: no cover - 依赖缺失时给一句能看懂的话
+        raise QueryError("服务端没有安装 openpyxl，读不了 xlsx。") from e
+    try:
+        book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as e:  # noqa: BLE001  坏文件、改了扩展名的别的格式都从这里出
+        raise QueryError(
+            f"这个 xlsx 打不开（{e}）：确认它是 Excel 文件，而不是改过扩展名的东西。"
+        ) from e
+    try:
+        names = list(book.sheetnames)
+        if not names:
+            raise QueryError("这个 xlsx 里没有工作表。")
+        wanted = (sheet or "").strip()
+        if wanted and wanted not in names:
+            raise QueryError(f"没有工作表 {wanted!r}；这份文件有：{'、'.join(names[:20])}。")
+        title = wanted or names[0]
+        header: list[str] = []
+        body: list[list[str]] = []
+        for raw in book[title].iter_rows(values_only=True):
+            cells = [_excel_cell(value) for value in raw]
+            if all(cell == "" for cell in cells):
+                continue
+            if not header:
+                header = _excel_header(cells)
+                continue
+            if len(cells) < len(header):
+                cells = cells + [""] * (len(header) - len(cells))
+            body.append(cells[: len(header)])
+            if len(body) >= MAX_ROWS:
+                break
+    finally:
+        book.close()
+
+    if not header:
+        raise QueryError("这个工作表是空的（连表头都没有）。")
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(header)
+    writer.writerows(body)
+    return out.getvalue(), title, len(body), len(header)
+
+
+def _excel_cell(value: Any) -> str:
+    """Excel 单元格 → 文本；浮点整数去掉 ``.0``，日期用 ISO 形态。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
+
+
+def _excel_header(cells: Sequence[str]) -> list[str]:
+    header: list[str] = []
+    seen: dict[str, int] = {}
+    for index, cell in enumerate(cells):
+        name = (cell or "").strip() or f"列{index + 1}"
+        if name in seen:
+            seen[name] += 1
+            name = f"{name}_{seen[name]}"
+        else:
+            seen[name] = 1
+        header.append(name)
+    return header
 
 
 def _cell(value: Any) -> str:
@@ -476,6 +563,42 @@ def run_sql(text: str, sql: str, *, limit: int = 20) -> str:
     return f"{body}\n{tail}{warning}"
 
 
+def describe(text: str) -> str:
+    """给出一张"这张表有什么"的名片：列名、类型、非空率、示例、前几行。
+
+    为什么需要它：模型不知道列叫什么，就只能猜列名 —— 猜错一次，工具报"列不存在"，
+    再来一次。先看一眼结构几乎不花钱（这里只回几十行），但能省掉后面一两轮试错。
+    类型判断只看**非空值**：一列里多数是数字、夹了几个空，仍是 number。
+    """
+    kind, rows = _load(text)
+    if not rows:
+        return f"这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
+    columns = list(rows[0].keys())
+    sample = rows[:3]
+    lines = [
+        f"识别为 {kind}：{len(rows)} 行 × {len(columns)} 列（原文 {len(text)} 字符）。",
+        "",
+        "| 列 | 类型 | 非空（抽样） | 示例 |",
+        "| --- | --- | --- | --- |",
+    ]
+    for name in columns:
+        values = [row.get(name, "") for row in rows[:200]]
+        filled = [value for value in values if str(value).strip()]
+        numeric = [value for value in filled if _num(str(value)) is not None]
+        column_type = "number" if filled and len(numeric) == len(filled) else "text"
+        example = str(filled[0])[:40] if filled else ""
+        lines.append(f"| {name} | {column_type} | {len(filled)}/{len(values)} | {example} |")
+    lines.append("")
+    lines.append("前 3 行：")
+    for row in sample:
+        lines.append(" · ".join(f"{c}={row.get(c, '')}" for c in columns))
+    lines.append("")
+    lines.append(
+        '下一步：分布用 stats / group，取子集用 filter，复杂条件用 op="sql"（表名 data）。'
+    )
+    return "\n".join(lines)
+
+
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
@@ -498,6 +621,9 @@ def run(
         raise QueryError(f"不认识的 op={op!r}，只支持 {'/'.join(OPS)}。")
     limit = max(1, min(int(limit or 20), 200))
     offset = max(0, int(offset or 0))
+
+    if choice == "describe":
+        return describe(text)
 
     kind, rows = _load(text)
     if not rows:

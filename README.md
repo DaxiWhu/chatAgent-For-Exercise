@@ -983,10 +983,22 @@ schedule / dispatch 触发，不进 PR）。退出码分两种语义：手动跑
 CSV」不是花一次钱：之后每一次调用都背着它，还会把用户原话挤出窗口——压缩一旦发生，
 最早被丢掉的就是"用户到底要什么"。
 
-`query_asset`（随 `AGENT_WORKSPACE_DIR` 一起暴露，和 `read_file` / `write_file` 同进退）
-把数据留在服务端算完，只把答案送回来，数据可以是 CSV、TSV、JSON 对象数组或纯文本。
-返回值末尾会明说「原文 N 字符没有进上下文，本次只返回 M 字符」——模型不看见这句，就会
-以为它手里只有这几行。两个层次：
+`query_asset`（随 `AGENT_WORKSPACE_DIR` 一起暴露，和 `read_file` / `write_file` /
+`list_data` 同进退）把数据留在服务端算完，只把答案送回来。数据可以是 CSV、TSV、Excel
+（`.xlsx`/`.xlsm`，首行当表头，可指定工作表）、JSON 对象数组或纯文本。返回值末尾会明说
+「原文 N 字符没有进上下文，本次只返回 M 字符」——模型不看见这句，就会以为它手里只有这几行。
+
+入口是先看、后问：`list_data` 列工作区里**真能打开**的文件（凭据、`.backup`、符号链接不出现），
+`query_asset op="describe"` 给列名/类型/非空率/示例。不知道列叫什么就只能猜，猜错一次浪费一轮，
+所以「先看结构」这一步几乎不花钱，却省掉后面一两轮试错。
+
+Excel 的表头会做两处补齐：空格子补成 `列N`、重名加后缀。不做的话表头带空/重名会被判成
+「不是表格」、退回纯文本，于是 `stats`/`group` 全部失效，而报错只会说"列不存在"。
+数值单元格去掉整数的 `.0`，日期用 ISO 形态——否则一列 `100` 会以 `100.0` 混成文本列，
+`SUM` 静默少算。
+
+同一个文件、同一条查询在进程内直接复用上次结果（键含文件大小与修改时间，文件一变就失效），
+重复问不会重复计算；命中记 `agent_asset_query_cache_hits_total`。两个层次：
 
 | 层次 | 形态 | 边界 |
 |---|---|---|
@@ -1006,6 +1018,7 @@ SQL 那一档就是「模型生成处理逻辑、由 agent 执行」的落地形
 声明式算子 + 只读 SQL 覆盖"算数据"，真程序留给容器那条路。
 
 指标：`agent_asset_query_total{op,result}`（`result="rejected"` 多 = 工具描述没讲清）、
+`agent_asset_query_cache_hits_total`（重复查询命中缓存，长任务里会明显上升）、
 `agent_asset_query_chars_saved_total`（累计省下的字符；与 `agent_tool_select_chars_saved_total`
 一起回答"这套省钱的机制到底省了多少"）。
 

@@ -33,6 +33,8 @@ CSV = "region,revenue,month\n华东,100,1\n华北,50,1\n华东,120,2\n西南,30,
 
 @pytest.fixture()
 def scratch():
+    # 查询结果缓存是模块级的（跨用例存活），这里先清掉，免得断言读到上一次的命中。
+    tools._QUERY_CACHE.clear()
     path = SCRATCH / f"aq-{uuid.uuid4().hex[:8]}"
     path.mkdir(parents=True)
     try:
@@ -391,3 +393,165 @@ def test_narrowing_counts_the_characters_it_saved(monkeypatch, sink):
 
     saved = sink.values("agent_tool_select_chars_saved_total")
     assert saved and saved[0]["amount"] > 0
+
+
+# --------------------------------------------------------------------------- #
+# Excel：业务数据最常见的形态
+# --------------------------------------------------------------------------- #
+def _write_xlsx(path: Path, rows: list[list[object]], *, sheet: str = "数据") -> None:
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.active.title = sheet
+    for row in rows:
+        book.active.append(row)
+    book.save(path)
+
+
+def test_an_excel_sheet_becomes_a_table(scratch):
+    """xlsx 要能直接当表查：否则模型只能整份 read_file，拿到的是二进制乱码。"""
+    path = scratch / "sales.xlsx"
+    _write_xlsx(path, [["region", "revenue"], ["华东", 100], ["华北", 50], ["华东", 120]])
+
+    text, title, rows, cols = assetquery.xlsx_to_text(path.read_bytes())
+
+    assert (title, rows, cols) == ("数据", 3, 2)
+    assert "华东,100" in text, "整数浮点要去掉 .0，否则统计列会被当成文本"
+    assert "合计 = 270" in assetquery.run(text, op="stats", column="revenue")
+
+
+def test_excel_can_pick_a_named_sheet(scratch):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    book.active.title = "一月"
+    book.active.append(["a"])
+    book.active.append([1])
+    second = book.create_sheet("二月")
+    second.append(["b"])
+    second.append([2])
+    path = scratch / "two.xlsx"
+    book.save(path)
+
+    text, title, _rows, _cols = assetquery.xlsx_to_text(path.read_bytes(), sheet="二月")
+    assert title == "二月" and "b" in text
+
+    with pytest.raises(assetquery.QueryError) as err:
+        assetquery.xlsx_to_text(path.read_bytes(), sheet="三月")
+    assert "一月" in str(err.value) and "二月" in str(err.value)
+
+
+def test_excel_headers_are_repaired_so_columns_stay_addressable(scratch):
+    """合并单元格留空、两列同名，在业务表里很常见。
+
+    不修的话表头带空/重名 ⇒ CSV 解析判"不是表格" ⇒ 退回纯文本 ⇒ stats/group 全废，
+    而报错只会说"列不存在"，查起来极费劲。
+    """
+    path = scratch / "messy.xlsx"
+    _write_xlsx(path, [[None, "revenue", "revenue"], ["华东", 1, 2]])
+
+    text, _title, _rows, _cols = assetquery.xlsx_to_text(path.read_bytes())
+
+    assert "列1" in text and "revenue_2" in text
+    # 两列各自独立可寻址：同名那列不会把另一列的数字吞进去。
+    assert "合计 = 1" in assetquery.run(text, op="stats", column="revenue")
+    assert "合计 = 2" in assetquery.run(text, op="stats", column="revenue_2")
+
+
+def test_the_query_tool_opens_an_xlsx(monkeypatch, scratch, state):
+    path = scratch / "sales.xlsx"
+    _write_xlsx(path, [["region", "revenue"], ["华东", 100], ["华北", 50]])
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+
+    out = _call(tools.query_asset, state, path="sales.xlsx", op="stats", column="revenue")
+
+    assert "合计 = 150" in out
+    assert "Excel 工作表" in out
+    assert "没有进上下文" in out
+
+
+# --------------------------------------------------------------------------- #
+# 先看结构，再问数
+# --------------------------------------------------------------------------- #
+def test_describe_lists_the_columns_and_their_types():
+    out = assetquery.run(CSV, op="describe")
+
+    assert "4 行" in out and "region" in out and "revenue" in out
+    assert "number" in out and "text" in out
+    assert 'op="sql"' in out
+
+
+def test_the_query_tool_can_describe(monkeypatch, scratch, state):
+    (scratch / "sales.csv").write_text(CSV, encoding="utf-8", newline="")
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+
+    out = _call(tools.query_asset, state, path="sales.csv", op="describe")
+
+    assert "revenue" in out and "number" in out
+
+
+# --------------------------------------------------------------------------- #
+# 目录发现：不知道有什么，就只能猜文件名
+# --------------------------------------------------------------------------- #
+def test_list_data_shows_only_files_that_can_be_opened(monkeypatch, scratch, state):
+    (scratch / "sales.csv").write_text(CSV, encoding="utf-8", newline="")
+    (scratch / "notes.md").write_text("# 说明", encoding="utf-8", newline="")
+    (scratch / ".env").write_text("SECRET=1", encoding="utf-8", newline="")
+    backup = scratch / ".backup"
+    backup.mkdir()
+    (backup / "old.csv").write_text(CSV, encoding="utf-8", newline="")
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+
+    out = _call(tools.list_data, state)
+
+    assert "sales.csv" in out and "notes.md" in out
+    assert "SECRET" not in out
+    assert ".backup" not in out and "old.csv" not in out
+
+
+def test_list_data_can_be_scoped_to_a_subdirectory(monkeypatch, scratch, state):
+    sub = scratch / "data"
+    sub.mkdir()
+    (sub / "a.csv").write_text(CSV, encoding="utf-8", newline="")
+    (scratch / "b.csv").write_text(CSV, encoding="utf-8", newline="")
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+
+    out = _call(tools.list_data, state, prefix="data")
+
+    assert "data/a.csv" in out and "b.csv" not in out
+
+
+def test_the_data_tools_are_all_hidden_without_a_workspace(monkeypatch):
+    monkeypatch.delenv("AGENT_WORKSPACE_DIR", raising=False)
+    assert tools.workspace_tools() == []
+
+
+# --------------------------------------------------------------------------- #
+# 重复查询不重复计算
+# --------------------------------------------------------------------------- #
+def test_the_same_query_is_not_recomputed(monkeypatch, scratch, state, sink):
+    (scratch / "sales.csv").write_text(CSV, encoding="utf-8", newline="")
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+
+    first = _call(tools.query_asset, state, path="sales.csv", op="stats", column="revenue")
+    second = _call(tools.query_asset, state, path="sales.csv", op="stats", column="revenue")
+
+    assert first == second
+    assert sink.values("agent_asset_query_cache_hits_total") == [{"amount": 1}]
+
+
+def test_editing_the_file_invalidates_the_cached_answer(monkeypatch, scratch, state):
+    path = scratch / "sales.csv"
+    path.write_text(CSV, encoding="utf-8", newline="")
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+
+    first = _call(tools.query_asset, state, path="sales.csv", op="stats", column="revenue")
+    # 换一份**长度完全相同**的内容：缓存键若只看大小，这里就会返回旧答案。
+    path.write_text(
+        "region,revenue,month\n华东,900,1\n华北,80,1\n华东,220,2\n西南,40,2\n",
+        encoding="utf-8",
+        newline="",
+    )
+    second = _call(tools.query_asset, state, path="sales.csv", op="stats", column="revenue")
+
+    assert "300" in first and "1240" in second, "文件变了还回旧答案，比算错更难发现"
