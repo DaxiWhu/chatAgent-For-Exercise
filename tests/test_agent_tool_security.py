@@ -372,7 +372,11 @@ def test_workspace_tools_stay_hidden_until_a_root_is_configured(monkeypatch):
     monkeypatch.delenv("AGENT_WORKSPACE_DIR", raising=False)
     assert tools.workspace_tools() == []
     monkeypatch.setenv("AGENT_WORKSPACE_DIR", ".")
-    assert [t.name for t in tools.workspace_tools()] == ["read_file", "write_file"]
+    assert [t.name for t in tools.workspace_tools()] == [
+        "read_file",
+        "write_file",
+        "query_asset",
+    ]
 
 
 def test_read_file_records_the_text_it_returned(monkeypatch, scratch, state):

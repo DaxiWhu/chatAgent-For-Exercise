@@ -1,0 +1,379 @@
+"""把大块原始数据在**模型之外**加工成小结果 —— 原始数据不进上下文。
+
+为什么需要这一层（心得里"原始数据全量投喂"那一条）
+================================================
+工具返回是直接进对话历史的，而历史的每一轮调用都要重新送进模型。于是"一次读进来
+一份 10 万行的 CSV"不是花一次钱，而是**之后每一次模型调用都花一次**，直到历史被
+压缩掉为止。两边的现有防线都不够：
+
+- ``AGENT_TOOL_RESULT_MAX_CHARS``（默认 8000）只在**入口**截断：模型拿到的是残片，
+  而且残片里通常既没有聚合值也没有规律 —— 它只好再读一次、再截一次；
+- 上下文压缩是**事后**的，压掉的往往是最早的用户原话（见 ``history_budget`` 的锚点
+  说明），代价是"模型忘了自己在做什么"。
+
+正确的做法是让这段数据**根本不进上下文**：给模型一个确定性的查询口，它说"按地区
+把营收加总"，这里在进程里算完，只把结果表送回去。原始数据一个字节都不进历史。
+
+为什么不生成代码去跑（程序化工具调用的另一种形态）
+------------------------------------------------
+"让模型写一段处理逻辑、在沙箱里跑"能力更强，但代价是**在宿主上执行模型生成的代码**：
+需要容器、需要网络与文件系统隔离、需要超时与内存上限，而且一旦漏洞就等于把机器交出去。
+本项目已经有容器化的 MCP 沙箱（``sandbox.py``）承担"真的要跑外部程序"的场景；
+这里刻意只做**声明式**的五种操作（切片 / 统计 / 分组 / 过滤 / 文本检索），全部用
+标准库实现、不含 ``eval``：省下的那部分 token 不值得换一个任意代码执行面。
+
+支持的数据形态
+--------------
+- **CSV / TSV**：自动识别分隔符与表头（``utf-8-sig``，容忍 BOM）。
+- **JSON**：``[{...}, ...]``、``{"rows": [...]}`` 这类"对象数组"；标量数组按单列处理。
+- **其他文本**：按行处理，只支持 ``head`` / ``slice`` / ``grep``。
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+from typing import Any, Sequence
+
+from .steps import ToolContractError
+
+__all__ = ["OPS", "QueryError", "run"]
+
+#: 支持的查询类型。写成别的值直接拒绝（不"猜一个最像的"：静默纠正会让模型以为
+#: 自己算的是统计，实际拿到的是前 20 行）。
+OPS = ("head", "slice", "stats", "group", "filter", "grep")
+
+#: 允许的聚合方式。
+AGGS = ("count", "sum", "mean", "min", "max")
+
+#: 解析进内存的行数上限。超过就拒绝并要求先切片 —— 这里的目标是"别进上下文"，
+#: 而不是"把一个大文件扛进进程"。
+MAX_ROWS = 50_000
+
+#: 返回给模型的字符上限。比工具层的全局截断（8000）更紧：一张表超过这个长度，
+#: 说明查询写得太宽，应该加 ``filter`` 或减小 ``limit``。
+MAX_OUT = 6000
+
+#: 一个文件最多读多少字节（8 MB）。再大的先切片/过滤，别整份拉进内存。
+MAX_FILE_BYTES = 8 * 1024 * 1024
+
+_MAX_PATTERN = 200
+
+
+class QueryError(ToolContractError):
+    """查询写错了（列名不存在、聚合方式不认识、正则编译失败……）。
+
+    继承 ``ToolContractError`` 是为了让它被记成 ``bad_args``（模型填错），
+    而不是 ``error``（实现坏了）—— 两者的处置方向完全相反。
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.reason = "bad_args"
+
+
+# --------------------------------------------------------------------------- #
+# 读入：三种形态归一成"一组行"
+# --------------------------------------------------------------------------- #
+def _load(text: str) -> tuple[str, list[dict[str, str]]]:
+    """把正文归一成 ``(kind, rows)``；``rows`` 是"列名 → 单元格文本"的有序字典。
+
+    顺序必须保留：表格的列顺序是给人看的，按字母排序会让"第一列是名称"变成
+    "第一列是 avg_value"。
+    """
+    stripped = text.lstrip()
+    if stripped[:1] in "[{":
+        parsed = _load_json(stripped)
+        if parsed is not None:
+            return "json", parsed
+    parsed_csv = _load_csv(text)
+    if parsed_csv is not None:
+        return "csv", parsed_csv
+    return "text", [{"line": line} for line in text.splitlines()]
+
+
+def _load_json(text: str) -> list[dict[str, str]] | None:
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    rows: Any = data
+    if isinstance(data, dict):
+        # ``{"rows": [...]}`` / ``{"data": [...]}`` / ``{"items": [...]}`` 是最常见的三种
+        for key in ("rows", "data", "items", "records", "results"):
+            if isinstance(data.get(key), list):
+                rows = data[key]
+                break
+        else:
+            rows = [data]
+    if not isinstance(rows, list):
+        return None
+    if not rows:
+        return []
+    if all(isinstance(item, dict) for item in rows):
+        out: list[dict[str, str]] = []
+        for item in rows[:MAX_ROWS]:
+            out.append({str(k): _cell(v) for k, v in item.items()})
+        return out
+    if all(not isinstance(item, (dict, list)) for item in rows):
+        return [{"value": _cell(item)} for item in rows[:MAX_ROWS]]
+    return None
+
+
+def _load_csv(text: str) -> list[dict[str, str]] | None:
+    """识别 CSV/TSV：第一行必须像表头（没有空列名、列数固定）。"""
+    sample = text[:4096]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
+    except csv.Error:
+        dialect = csv.excel
+    try:
+        reader = csv.reader(io.StringIO(text), dialect)
+        buffer = list(reader)
+    except csv.Error:
+        return None
+    if len(buffer) < 2:
+        return None
+    header = [h.strip() for h in buffer[0]]
+    if not header or any(not h for h in header) or len(set(header)) != len(header):
+        return None
+    if len(header) < 2:
+        # 单列不算表：任何一段普通文字按单列解析都"成功"（第一行是表头、其余是行），
+        # 于是 grep 去找不到 "line" 列、stats 会报"列 x 不存在"，看着像解析器坏了。
+        # 交给纯文本分支，行号与 grep 才成立。
+        return None
+    width = len(header)
+    rows: list[dict[str, str]] = []
+    for line in buffer[1 : MAX_ROWS + 1]:
+        if len(line) < width:
+            line = line + [""] * (width - len(line))
+        elif len(line) > width:
+            # 多出来的字段说明根本不是这张表（比如正文里恰好有逗号）；
+            # 但只有**少数几行**不齐时更像坏行，截掉即可。
+            line = line[:width]
+        rows.append({header[i]: line[i].strip() for i in range(width)})
+    if not rows:
+        return None
+    return rows
+
+
+def _cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _num(text: str) -> float | None:
+    """把单元格解析成数字。容忍千分位与货币符号，**不容忍**百分比（见下）。
+
+    ``12%`` 不折算成 0.12：那样 "sum" 出来的数会悄悄换个量纲，而模型没有任何线索
+    能发现 -- 宁可判成非数字，让它自己决定怎么算。
+    """
+    raw = (text or "").strip().replace(",", "").replace("，", "")
+    for symbol in ("¥", "￥", "$", "元", " "):
+        raw = raw.replace(symbol, "")
+    if not raw or raw.endswith("%") or raw.endswith("％"):
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _column(rows: Sequence[dict[str, str]], name: str) -> str:
+    """按列名取列（大小写不敏感、去首尾空格）。找不到就报出有哪些列。"""
+    wanted = (name or "").strip().lower()
+    if not wanted:
+        raise QueryError("这次查询需要指定 column（列名）。")
+    columns = list(rows[0].keys()) if rows else []
+    for column in columns:
+        if column.strip().lower() == wanted:
+            return column
+    raise QueryError(
+        f"没有名为 {name!r} 的列。这张表的列是：{'、'.join(columns[:20]) or '（空表）'}。"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 各种查询
+# --------------------------------------------------------------------------- #
+def _table(rows: Sequence[dict[str, str]], columns: Sequence[str], *, total: int) -> str:
+    lines = [" | ".join(columns)]
+    for row in rows:
+        lines.append(" | ".join(str(row.get(c, "")) for c in columns))
+    body = "\n".join(lines)
+    if len(body) > MAX_OUT:
+        body = body[:MAX_OUT] + f"\n…（结果太长，截到 {MAX_OUT} 字符；请加 filter 或减小 limit。）"
+    return body
+
+
+def _slice(rows: Sequence[dict[str, str]], *, offset: int, limit: int) -> str:
+    columns = list(rows[0].keys()) if rows else []
+    window = list(rows[offset : offset + limit])
+    if not window:
+        return f"这个区间没有数据（共 {len(rows)} 行，offset={offset}）。"
+    body = _table(window, columns, total=len(rows))
+    return f"{body}\n（共 {len(rows)} 行，这里给第 {offset + 1}~{offset + len(window)} 行。）"
+
+
+def _stats(rows: Sequence[dict[str, str]], *, column: str) -> str:
+    name = _column(rows, column)
+    values = [_num(row.get(name, "")) for row in rows]
+    numbers = [v for v in values if v is not None]
+    if not numbers:
+        return (
+            f"列 {name!r} 里没有可当数字解析的值（{len(rows)} 行，例如 "
+            f"{rows[0].get(name, '')!r}）。它可能是一列名称，改用 group/count 需要另一列。"
+        )
+    total = sum(numbers)
+    return "\n".join(
+        [
+            f"列 {name}（{len(rows)} 行，其中 {len(numbers)} 个数字、{len(rows) - len(numbers)} 个非数字）",
+            f"合计 = {total:.6g}",
+            f"均值 = {total / len(numbers):.6g}",
+            f"最小 = {min(numbers):.6g}",
+            f"最大 = {max(numbers):.6g}",
+        ]
+    )
+
+
+def _group(
+    rows: Sequence[dict[str, str]], *, by: str, column: str, agg: str, limit: int
+) -> str:
+    key_column = _column(rows, by)
+    agg = (agg or "count").strip().lower()
+    if agg not in AGGS:
+        raise QueryError(f"不认识的 agg={agg!r}，只支持 {'/'.join(AGGS)}。")
+    if agg != "count" and not column:
+        raise QueryError(f"agg={agg} 需要再指定 column（对哪一列做聚合）。")
+
+    value_column = _column(rows, column) if column else ""
+    buckets: dict[str, list[float]] = {}
+    counts: dict[str, int] = {}
+    for row in rows:
+        key = (row.get(key_column) or "").strip()
+        counts[key] = counts.get(key, 0) + 1
+        if value_column:
+            number = _num(row.get(value_column, ""))
+            if number is not None:
+                buckets.setdefault(key, []).append(number)
+
+    def _value(key: str) -> float:
+        if agg == "count":
+            return float(counts[key])
+        numbers = buckets.get(key) or []
+        if not numbers:
+            return 0.0
+        if agg == "sum":
+            return float(sum(numbers))
+        if agg == "mean":
+            return sum(numbers) / len(numbers)
+        if agg == "min":
+            return float(min(numbers))
+        return float(max(numbers))
+
+    ranked = sorted(counts, key=lambda k: (-_value(k), k))[:limit]
+    lines = [f"{key_column} | {agg}({value_column or '行数'})"]
+    for key in ranked:
+        value = _value(key)
+        shown = f"{value:.6g}" if agg != "count" else str(int(value))
+        lines.append(f"{key or '（空）'} | {shown}")
+    return "\n".join(lines) + f"\n（共 {len(counts)} 组，按 {agg} 取前 {len(ranked)} 组。）"
+
+
+def _filter(
+    rows: Sequence[dict[str, str]], *, column: str, value: str, limit: int
+) -> str:
+    name = _column(rows, column)
+    wanted = (value or "").strip().lower()
+    numbers = _num(wanted)
+    matched: list[dict[str, str]] = []
+    for row in rows:
+        cell = (row.get(name) or "").strip().lower()
+        if cell == wanted or (numbers is not None and _num(cell) == numbers):
+            matched.append(row)
+    if not matched:
+        return f"没有一行的 {name} 等于 {value!r}（共 {len(rows)} 行）。"
+    window = matched[:limit]
+    body = _table(window, list(rows[0].keys()), total=len(matched))
+    return f"{body}\n（命中 {len(matched)} 行，这里给前 {len(window)} 行。）"
+
+
+def _row_text(row: dict[str, str]) -> str:
+    """一行在 grep 眼里的样子：纯文本行就是它自己，表格行把各列拼起来。
+
+    只认 ``row["line"]`` 会让"在 CSV 里找一条记录"这种最自然的用法静默返回零命中 ——
+    表格不是另一种东西，它也是文本，只是有列名。
+    """
+    if set(row) == {"line"}:
+        return row["line"]
+    return " | ".join(row.values())
+
+
+def _grep(rows: Sequence[dict[str, str]], *, pattern: str, limit: int) -> str:
+    if not pattern:
+        raise QueryError("grep 需要给 pattern（正则表达式）。")
+    if len(pattern) > _MAX_PATTERN:
+        raise QueryError(f"pattern 太长（{len(pattern)} > {_MAX_PATTERN}）：请缩小到关键词。")
+    try:
+        compiled = re.compile(pattern, re.IGNORECASE)
+    except re.error as e:
+        raise QueryError(f"正则写错了：{e}") from e
+    lines = [_row_text(row) for row in rows]
+    hits = [(i + 1, line) for i, line in enumerate(lines) if compiled.search(line)]
+    if not hits:
+        return f"没有匹配 {pattern!r} 的行（扫描 {len(lines)} 行）。"
+    window = hits[:limit]
+    body = "\n".join(f"{number}: {line[:300]}" for number, line in window)
+    return f"{body}\n（命中 {len(hits)} 行，这里给前 {len(window)} 行。）"
+
+
+# --------------------------------------------------------------------------- #
+# 入口
+# --------------------------------------------------------------------------- #
+def run(
+    text: str,
+    *,
+    op: str = "head",
+    column: str = "",
+    by: str = "",
+    agg: str = "",
+    value: str = "",
+    pattern: str = "",
+    limit: int = 20,
+    offset: int = 0,
+) -> str:
+    """对 ``text`` 执行一次查询，返回**小结果**（表格 / 统计值 / 命中行）。"""
+    choice = (op or "head").strip().lower()
+    if choice not in OPS:
+        raise QueryError(f"不认识的 op={op!r}，只支持 {'/'.join(OPS)}。")
+    limit = max(1, min(int(limit or 20), 200))
+    offset = max(0, int(offset or 0))
+
+    kind, rows = _load(text)
+    if not rows:
+        return f"这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
+
+    if kind == "text" and choice in ("stats", "group", "filter"):
+        raise QueryError(
+            f"这份数据被识别成纯文本（不是表格），做不了 {choice}。"
+            "可用：head / slice / grep。"
+        )
+
+    if choice == "head":
+        return _slice(rows, offset=0, limit=limit)
+    if choice == "slice":
+        return _slice(rows, offset=offset, limit=limit)
+    if choice == "stats":
+        return _stats(rows, column=column)
+    if choice == "group":
+        return _group(rows, by=by, column=column, agg=agg, limit=limit)
+    if choice == "filter":
+        return _filter(rows, column=column, value=value, limit=limit)
+    return _grep(rows, pattern=pattern, limit=limit)

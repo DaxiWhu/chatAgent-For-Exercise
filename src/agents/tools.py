@@ -42,7 +42,17 @@ from .. import observability
 from ..envutil import env_int, env_str
 from ..rag import guard
 from ..rag.retrieval import build_citations
-from . import approval, claims, memory, memory_digest, plan, planreview, policy, workspace
+from . import (
+    approval,
+    assetquery,
+    claims,
+    memory,
+    memory_digest,
+    plan,
+    planreview,
+    policy,
+    workspace,
+)
 from .context import TaskContext
 from .steps import ToolContractError, steps_enabled, tool_error_handler
 from .toolpool import run_tool_step
@@ -549,7 +559,7 @@ def workspace_tools() -> list[Any]:
     由 ``frontline`` 在装配时调用：未配置就**不出现**在 ``tools=[...]`` 里，
     模型看不到、也不会为它多花一次决策。
     """
-    return [read_file, write_file] if _project_workspace() is not None else []
+    return [read_file, write_file, query_asset] if _project_workspace() is not None else []
 
 
 @function_tool(failure_error_function=tool_error_handler("read_file"))
@@ -578,7 +588,9 @@ def read_file(ctx: RunContextWrapper[TaskContext], path: str) -> str:
         return (
             text[:_FILE_RETURN_LIMIT]
             + f"\n…（全文共 {len(text)} 字符，这里只显示前 {_FILE_RETURN_LIMIT} 字符；"
-            "要改它请只改你能确认的部分，服务端会以全文做覆盖校验。）"
+            "要改它请只改你能确认的部分，服务端会以全文做覆盖校验。"
+            "如果只是想从里面取出某些值/行，改用 query_asset —— 它把原文留在服务端，"
+            "只回结果，不会让后面每一轮都背着这份全文。）"
         )
     return text
 
@@ -624,6 +636,84 @@ def write_file(ctx: RunContextWrapper[TaskContext], path: str, content: str) -> 
         ws.write(rel, content)
     state.observed[rel] = content
     return f"已写入 {rel}（{len(content)} 字符，{len(content.encode('utf-8'))} 字节）。"
+
+
+@function_tool(failure_error_function=tool_error_handler("query_asset"))
+@_isolated("query_asset")
+def query_asset(
+    ctx: RunContextWrapper[TaskContext],
+    path: str,
+    op: str = "head",
+    column: str = "",
+    by: str = "",
+    agg: str = "",
+    value: str = "",
+    pattern: str = "",
+    limit: int = 20,
+    offset: int = 0,
+) -> str:
+    """在**不把原文放进上下文**的前提下，查询项目空间里的大文件。
+
+    为什么需要它：工具返回会进对话历史，而历史每一轮都要重新送进模型 ——
+    读一份 10 万行的 CSV 不是花一次钱，而是**之后每一次调用都花一次**。用这个工具
+    让数据在进程里算完，只把"答案"送回来（合计、分组表、命中的几行）。
+
+    支持的数据：CSV/TSV（自动识别分隔符与表头）、JSON 对象数组、纯文本（按行）。
+    操作：
+      · ``head`` —— 前 N 行（先看一眼结构时用）
+      · ``slice`` —— 第 ``offset`` 行起 N 行
+      · ``stats`` —— 某一列的 合计 / 均值 / 最小 / 最大（要 ``column``）
+      · ``group`` —— 按 ``by`` 分组后对 ``column`` 做 ``agg``（count/sum/mean/min/max）
+      · ``filter`` —— ``column`` 等于 ``value`` 的行
+      · ``grep`` —— 纯文本里正则命中 ``pattern`` 的行
+
+    什么时候别用它：不确定文件长什么样时先用它 ``head``，**不要**先用 ``read_file``
+    把整份读进来 —— 那次读入会把后面每一轮的上下文都撑大。
+
+    Args:
+        path: 项目空间内的**相对**路径。
+        op: 操作名，默认 ``head``。
+        column: 要统计/聚合/过滤的列名（大小写不敏感）。
+        by: ``group`` 的分组列名。
+        agg: ``group`` 的聚合方式，默认 ``count``。
+        value: ``filter`` 要匹配的值。
+        pattern: ``grep`` 的正则。
+        limit: 最多返回多少行/组（1~200，默认 20）。
+        offset: ``slice`` 的起始行（从 0 开始）。
+    """
+    ws = _project_workspace()
+    if ws is None:
+        raise ToolContractError(
+            "项目空间读写没有启用（AGENT_WORKSPACE_DIR 为空）：query_asset 不可用。"
+        )
+    rel = (path or "").strip()
+    text = ws.read(rel)
+    if len(text) > assetquery.MAX_FILE_BYTES:
+        raise ToolContractError(
+            f"{rel} 太大（{len(text)} 字符 > {assetquery.MAX_FILE_BYTES}）："
+            "这不是查询该解决的问题。先确认是不是拿错了文件，或让使用者先切分。"
+        )
+    chosen = (op or "head").strip().lower()
+    try:
+        out = assetquery.run(
+            text,
+            op=chosen,
+            column=column,
+            by=by,
+            agg=agg,
+            value=value,
+            pattern=pattern,
+            limit=limit,
+            offset=offset,
+        )
+    except assetquery.QueryError:
+        observability.counter("agent_asset_query_total", op=chosen, result="rejected")
+        raise
+    saved = max(0, len(text) - len(out))
+    observability.counter("agent_asset_query_total", op=chosen, result="ok")
+    if saved:
+        observability.counter("agent_asset_query_chars_saved_total", amount=saved)
+    return f"{out}\n（原文 {len(text)} 字符没有进上下文，本次只返回 {len(out)} 字符。）"
 
 
 # --------------------------------------------------------------------------- #

@@ -52,6 +52,7 @@ CAPABILITIES: dict[str, tuple[str, ...]] = {
     # 可外发），项目空间是源码（覆盖要留备份、要和别人协作）—— 混在一起等于
     # 用同一条权限做两件风险不同的事。
     "read_file": ("fs.read:workspace",),
+    "query_asset": ("fs.read:workspace",),
     "write_file": ("fs.write:workspace",),
     "kb_search": ("kb.read:tenant",),
     "remember": ("memory.write:tenant",),

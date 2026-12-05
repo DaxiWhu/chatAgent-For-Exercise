@@ -38,6 +38,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
 from typing import Any, Collection, Sequence
@@ -70,6 +71,9 @@ _DEFAULT_KEEP = (
     "forget",
     "read_file",
     "write_file",
+    # 查询口与读写口同进退：裁掉它而留下 read_file，模型就只能把大文件整份读进来 ——
+    # 那正是这条注释下面"上下文管理"要避免的形态。
+    "query_asset",
     # 计划工具必须永远在场：如果被裁掉，模型会"照着计划做事"却没有更新进度的手段，
     # 交付时还反过来被提醒"计划没收尾" —— 裁它等于制造一个无法满足的约束。
     "update_plan",
@@ -140,6 +144,21 @@ def _description_of(tool: Any) -> str:
     return str(getattr(tool, "description", "") or "")
 
 
+def _chars_of(tool: Any) -> int:
+    """这个工具的定义在**每一次模型调用**里要占多少字符。
+
+    名字 + 描述 + 参数 schema 三者都会随请求一起发给模型。按字符估而不是按 token：
+    token 数取决于模型的分词表（这里没有），字符数对"裁掉了多少"这个用途足够，
+    而且算得比 tokenizer 便宜。
+    """
+    schema = getattr(tool, "params_json_schema", None)
+    try:
+        size = len(json.dumps(schema, ensure_ascii=False, sort_keys=True)) if schema else 0
+    except (TypeError, ValueError):
+        size = 0
+    return len(_name_of(tool)) + len(_description_of(tool)) + size
+
+
 def score(goal: str, tool: Any) -> int:
     """这个工具与本轮目标的相关度（名字命中 3 分 / 描述命中 1 分）。"""
     query = tokens(goal)
@@ -187,6 +206,10 @@ def select(
     chosen = [t for index, t in enumerate(optional) if index in winners]
     observability.counter("agent_tool_select_total", result="narrowed")
     observability.counter("agent_tool_select_dropped_total", amount=len(optional) - len(chosen))
+    saved = sum(_chars_of(t) for t in optional if t not in chosen)
+    if saved:
+        # 每次调用都会重新送一遍工具定义 ⇒ 省下的是"每次模型调用"的量，不是一次性的。
+        observability.counter("agent_tool_select_chars_saved_total", amount=saved)
     logging.info(
         "工具裁剪：目标命中 %d 个可选工具，按上限 %d 暴露 %s，裁掉 %s",
         len(hits),

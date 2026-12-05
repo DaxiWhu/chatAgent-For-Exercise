@@ -17,8 +17,9 @@ chatAgent/
 │  │  ├─ runner.py           `Runner` 的调用与结果整理（`TaskOutcome`）
 │  │  ├─ frontline.py        入口 agent（判定 reply / transfer）+ 交付工具
 │  │  ├─ specialists.py      专家 agent（检索、文学创作…）
-│  │  ├─ tools.py            工具：检索 / 交付 / 落盘，以及时间 / 算术 / 资产回读
+│  │  ├─ tools.py            工具：检索 / 交付 / 落盘 / 大文件查询，以及时间 / 算术 / 资产回读
 │  │  ├─ plan.py             开局显式规划：步骤 + 可核对的完成标准
+│  │  ├─ assetquery.py       大文件查询：在服务端算，只把结果送回模型
 │  │  ├─ approval.py         工具审批：`deliver(needs_review=True)` 停在交付前
 │  │  ├─ compaction.py       跨轮历史压缩
 │  │  └─ session.py          官方 `Session` 的 PG 后端（跨轮历史唯一载体）
@@ -975,6 +976,30 @@ schedule / dispatch 触发，不进 PR）。退出码分两种语义：手动跑
   新动作。所以另有一条**只按工具名**的计数，到线之后回给模型的文案改成"不要再调用
   它"，并说清三条出路。**只改文案、不摘工具**：运行中改变模型看到的世界，改坏了
   没人发现。计数 `agent_tool_give_up_total` 只在**刚好到线**那一次记。
+
+### 大文件：查询，而不是读进来
+
+工具结果会进对话历史，而历史**每一轮都要重新送进模型**。所以「读一份 5 万行的
+CSV」不是花一次钱：之后每一次调用都背着它，还会把用户原话挤出窗口——压缩一旦发生，
+最早被丢掉的就是"用户到底要什么"。
+
+`query_asset`（随 `AGENT_WORKSPACE_DIR` 一起暴露，和 `read_file` / `write_file` 同进退）
+把数据留在服务端算完，只把答案送回来：`head` / `slice` / `stats` / `group` / `filter` /
+`grep`，数据可以是 CSV、TSV、JSON 对象数组或纯文本。返回值末尾会明说「原文 N 字符没有
+进上下文，本次只返回 M 字符」——模型不看见这句，就会以为它手里只有这几行。
+
+拒绝的路都带出路：列名不存在时列出真实列名、纯文本上做聚合时说明它只能 `head`/`grep`、
+文件超过 8MB 时直说这不该用查询解决。`read_file` 的截断提示也会把模型引到这里。
+
+**为什么不让模型生成处理代码去跑**（心得里"程序化工具调用"的字面形态）：那等于把一个
+由模型撰写的程序放进宿主进程执行。本项目的定位是「工具 + 确定性代码」，一旦执行模型
+生成的代码，围栏、审批、路径牢房全部绕过去了。所以这里选的是**固定算子**：能力有限，
+但每个算子的行为可审计、可测试、不需要沙箱兜底。模型真的需要任意逻辑时，`calculate`
+覆盖算术，其余交给人工。
+
+指标：`agent_asset_query_total{op,result}`（`result="rejected"` 多 = 工具描述没讲清）、
+`agent_asset_query_chars_saved_total`（累计省下的字符；与 `agent_tool_select_chars_saved_total`
+一起回答"这套省钱的机制到底省了多少"）。
 
 ### 计划：开局把步骤和验收标准写下来
 
