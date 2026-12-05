@@ -278,9 +278,46 @@ def _max_fires() -> int:
     """
     return env_int(
         "AGENT_REFLECT_MAX_FIRES",
-        max_level1() + max_level2() + len(_FORCED),
+        max_level1() + max_level2() + len(_FORCED) + max_panorama(),
         lo=1,
     )
+
+
+def _every_tools() -> int:
+    """每多少个动作做一次**中途全景检查**（``AGENT_REFLECT_EVERY_TOOLS``，默认 12，``0`` = 关）。
+
+    为什么要有它（2026-12-05）
+    ------------------------
+    其余触发原因全是"有迹象才查"：失败、重复、震荡、换人 —— 而**一路顺畅的走错方向**
+    一条迹象都没有。``early`` 只覆盖第 2 个动作，``delivery`` 只在最后；中间那十几个
+    动作恰好是长任务最容易走偏、也最贵的一段。
+    """
+    return env_int("AGENT_REFLECT_EVERY_TOOLS", 12, lo=0)
+
+
+def max_panorama() -> int:
+    """一次运行里最多做几次中途全景检查（``AGENT_REFLECT_MAX_PANORAMA``，默认 2，``0`` = 关）。
+
+    ⚠️ 独立额度、**不占** ``AGENT_REFLECT_MAX_FIRES`` 里给两级干预留的那几个位：
+    全景检查是"看方向"，与"纠正某个动作"是两种目的，混在一个额度里会互相饿死
+    （最常见的形态是计数型判据先把额度吃光，于是长任务一次方向检查都没做）。
+    """
+    return env_int("AGENT_REFLECT_MAX_PANORAMA", 2, lo=0)
+
+
+def _panorama_due(counts: dict[str, int], state: ReflectionState) -> bool:
+    """该不该做下一次中途全景检查。
+
+    与计数型判据同一口径：阈值同时是"什么时候开始看"和"多久再看一眼" ——
+    12 ⇒ 第 12、24 个动作各看一眼，上限 ``max_panorama()`` 次。
+    """
+    every = _every_tools()
+    if every <= 0:
+        return False
+    done = state.fired.get("panorama", 0)
+    if done >= max_panorama():
+        return False
+    return counts.get("tools", 0) >= every * (done + 1)
 
 
 def _level2_line() -> int:
@@ -328,19 +365,21 @@ def _warn_once_if_the_cap_is_too_small() -> None:
     global _cap_warned
     if _cap_warned:
         return
-    need = max_level1() + max_level2() + len(_FORCED)
+    need = max_level1() + max_level2() + len(_FORCED) + max_panorama()
     if _max_fires() >= need:
         return
     _cap_warned = True
     logging.warning(
         "反思闸门配置自检：AGENT_REFLECT_MAX_FIRES=%d < AGENT_REFLECT_MAX_LEVEL1=%d + "
-        "AGENT_REFLECT_MAX_LEVEL2=%d + 强制检查点 %d ⇒ **退回与强制检查会静默失效**"
+        "AGENT_REFLECT_MAX_LEVEL2=%d + 强制检查点 %d + 全景检查 %d ⇒ "
+        "**退回、强制检查与全景检查会静默失效**"
         "（额度会被先到的那几类判据用光）。这不会报错、也不影响交付，只会让某些介入"
         "永远不发生。",
         _max_fires(),
         max_level1(),
         max_level2(),
         len(_FORCED),
+        max_panorama(),
     )
 
 
@@ -560,6 +599,14 @@ class ReflectionState:
     docstring 第 2 条），模型看到那条动作又回来了、很可能再调一次。
     """
 
+    panorama_seq: int = 0
+    """上一次**中途全景检查**出发时的动作数。
+
+    只服务一件事：让全景检查看"上次看之后新发生的动作"，而不是把整条历史重发一遍。
+    长任务的证据里若混进前 50 个早已判过 ok 的动作，模型会被"总量看着很忙"误导，
+    而真正要回答的是"**这一段**有没有拐出去"。
+    """
+
     intervened: dict[str, tuple[int, int]] = field(default_factory=dict)
     """每类问题**最近一次介入**发生在第几个动作、用了第几级 —— 反思账本的记账位。
 
@@ -734,12 +781,21 @@ def maybe_reflect(context: Any, *, tool: str = "") -> None:
                 "agent_reflection_skipped_total", reason="cap", trigger=forced
             )
         return
-    trigger = forced or _due(counts, state)
+    trigger = forced
+    if trigger is None and _panorama_due(counts, state):
+        # 中途全景检查：与计数型判据**并列**的第四个触发原因。放在 ``_due`` 之前，
+        # 是因为它有时间意义（攒够了就看一眼），而计数型判据随时可能被"重复/失败"
+        # 抢走额度 —— 一路顺畅的长任务恰恰没有任何计数信号。
+        trigger = "panorama"
+    if trigger is None:
+        trigger = _due(counts, state)
     if trigger is None:
         return
     state.fired[trigger] = state.fired.get(trigger, 0) + 1
     if trigger in _FORCED:
         state.forced.add(trigger)
+    if trigger == "panorama":
+        state.panorama_seq = counts["tools"]
     evidence = evidence_of(context, trigger=trigger)
     try:
         task = asyncio.create_task(_run(context, evidence, trigger))
@@ -902,6 +958,13 @@ def evidence_of(context: Any, *, trigger: str = "") -> str:
     去重后按发生顺序排列、最多 ``_MAX_EVIDENCE`` 条。
     """
     steps = list(getattr(getattr(context, "steps", None), "steps", []) or [])
+    # 全景检查只看**上一次检查之后**的动作（没有上一次就是全部）。
+    if trigger == "panorama":
+        state = _state_of(context)
+        since = int(getattr(state, "panorama_seq", 0) or 0) if state else 0
+        fresh = [s for s in steps if int(getattr(s, "seq", 0) or 0) > since]
+        if fresh:
+            steps = fresh
     repeats = getattr(getattr(context, "steps", None), "repeat_counts", None)
     hot_fingerprints = set(repeats().keys()) if callable(repeats) else set()
 
@@ -929,6 +992,13 @@ def evidence_of(context: Any, *, trigger: str = "") -> str:
     goal = _goal_line(context)
     if goal:
         lines.append(goal)
+    if trigger == "panorama":
+        lines.append(
+            "这是长任务中途的一次**全景检查**（不是交付前、也不是某一步失败）："
+            "下面只给你**上一次检查之后**的动作。请回答一个问题 —— "
+            "照现在这条路走下去，还能交付第一行那个原始目标吗？"
+            "能就判 ok；若它已经在做另一件事、或只做了一半就当作做完了，判 off_track。"
+        )
     if trigger == "delivery":
         lines.append(
             "这是**交付前**的一次检查：下面那份正文马上要发给用户了。"
@@ -1185,6 +1255,10 @@ _REFLECT_PROMPT = (
     "结果写的是「读了某个文件」；预期要一份表格，结果只有一段说明 —— 这算假完成，"
     "因为结果看着很具体，却不是这一步该交的东西。只在**明显不是同一样东西**时判；"
     "预期写得笼统、结果确实覆盖了它时给 ok。\n"
+    "\n"
+    "若证据开头写的是「中途全景检查」，就把注意力放在**方向**上："
+    "这一段动作是在推进原始目标，还是在做一件别的、或者只是在把半成品抛光。"
+    "此时不要因为动作本身没问题就给 ok —— 它问的是「照这样走下去能不能交付」。\n"
     "\n"
     "判 off_track 时必须对照第一行的「原始目标」：问自己"
     "「照现在这条路走下去，还能交付目标要的那个东西吗」。"

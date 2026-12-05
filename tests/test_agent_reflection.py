@@ -62,6 +62,8 @@ _KNOBS = (
     "AGENT_REFLECT_TIMEOUT",
     "AGENT_REFLECT_WAIT_SECONDS",
     "AGENT_REFLECT_RECUR_WINDOW",
+    "AGENT_REFLECT_EVERY_TOOLS",
+    "AGENT_REFLECT_MAX_PANORAMA",
     "AGENT_HISTORY_TOKEN_LIMIT",
 )
 
@@ -1603,3 +1605,115 @@ def test_the_run_ends_by_settling_the_ledger(tmp_path, monkeypatch):
     asyncio.run(_run_frontline("写一段文字", ctx=ctx, model=model))
 
     assert called == [ctx]
+
+
+# --------------------------------------------------------------------------- #
+# 十、中途全景检查（panorama）：一路顺畅的长任务也要看一眼方向
+# --------------------------------------------------------------------------- #
+def test_panorama_waits_for_the_first_multiple(monkeypatch, sink):
+    """每 N 个动作看一眼：第 N 个之前**不看**（那是白花一次模型调用）。
+
+    ⚠️ 把计数型判据推到远处（``0`` 会被夹到 1，关不掉），否则它们会先响 ——
+    本条测的是 panorama 自己。
+    """
+    _enable(
+        monkeypatch,
+        AGENT_REFLECT_AFTER_TOOLS=999,
+        AGENT_REFLECT_AFTER_HEAVY=999,
+        AGENT_REFLECT_AFTER_HOPS=999,
+        AGENT_REFLECT_AFTER_STARTED=0,
+        AGENT_REFLECT_EVERY_TOOLS=3,
+    )
+    ctx = TaskContext()
+    for i in range(1, 3):
+        _do(ctx, "kb_search", json.dumps({"q": i}), i)
+    _fire(ctx)
+    assert ctx.reflection.fired == {}
+
+    _do(ctx, "kb_search", json.dumps({"q": 3}), 3)
+    _fire(ctx)
+
+    assert ctx.reflection.fired == {"panorama": 1}
+    # 窗口起点记在"当时有多少个动作"上，下一次只看它之后的部分。
+    assert ctx.reflection.panorama_seq == 3
+    fired = [e for e in sink.counters("agent_reflections_total")
+             if e[3].get("trigger") == "panorama"]
+    assert fired, "全景检查没有打出 trigger=panorama"
+
+
+def test_panorama_stops_after_its_own_quota(monkeypatch):
+    """额度是**自己的**（``AGENT_REFLECT_MAX_PANORAMA``），用完就不再看。"""
+    _enable(
+        monkeypatch,
+        AGENT_REFLECT_AFTER_TOOLS=999,
+        AGENT_REFLECT_AFTER_HEAVY=999,
+        AGENT_REFLECT_AFTER_HOPS=999,
+        AGENT_REFLECT_AFTER_STARTED=0,
+        AGENT_REFLECT_EVERY_TOOLS=2,
+        AGENT_REFLECT_MAX_PANORAMA=1,
+    )
+    ctx = TaskContext()
+    for i in range(1, 9):
+        _do(ctx, "kb_search", json.dumps({"q": i}), i)
+        _fire(ctx)
+
+    assert ctx.reflection.fired.get("panorama") == 1
+
+
+def test_panorama_can_be_switched_off_two_ways(monkeypatch):
+    """``EVERY_TOOLS=0`` 与 ``MAX_PANORAMA=0`` 都能关，且关掉时不影响别的判据。"""
+    for knobs in ({"AGENT_REFLECT_EVERY_TOOLS": 0}, {"AGENT_REFLECT_MAX_PANORAMA": 0}):
+        _enable(
+            monkeypatch,
+            AGENT_REFLECT_AFTER_TOOLS=999,
+            AGENT_REFLECT_AFTER_HEAVY=999,
+            AGENT_REFLECT_AFTER_HOPS=999,
+            AGENT_REFLECT_AFTER_STARTED=0,
+            **knobs,
+        )
+        ctx = TaskContext()
+        for i in range(1, 13):
+            _do(ctx, "kb_search", json.dumps({"q": i}), i)
+        _fire(ctx)
+        assert ctx.reflection.fired == {}, knobs
+
+
+def test_panorama_only_shows_actions_since_the_last_check(monkeypatch):
+    """证据只含**上一次检查之后**的动作。
+
+    判据：第一次检查时留下的结果文本，第二次检查的证据里**不该**再出现 ——
+    否则"总量看着很忙"会把"这一段其实什么也没推进"盖住。
+    """
+    _enable(
+        monkeypatch,
+        AGENT_REFLECT_AFTER_TOOLS=999,
+        AGENT_REFLECT_AFTER_HEAVY=999,
+        AGENT_REFLECT_AFTER_HOPS=999,
+        AGENT_REFLECT_AFTER_STARTED=0,
+        AGENT_REFLECT_EVERY_TOOLS=4,
+    )
+    ctx = TaskContext()
+    for i in range(1, 5):
+        _do(ctx, "kb_search", json.dumps({"q": i}), i)
+    _fire(ctx)
+    assert ctx.reflection.panorama_seq == 4
+
+    for i in range(5, 9):
+        _do(ctx, "kb_search", json.dumps({"q": i}), i)
+
+    evidence = R.evidence_of(ctx, trigger="panorama")
+    assert "结果4" not in evidence
+    assert "结果8" in evidence
+    assert "全景检查" in evidence
+
+
+def test_the_default_fire_cap_leaves_room_for_panorama(monkeypatch):
+    """默认发起上限必须装得下"两级干预 + 两个强制点 + 全景检查"。
+
+    装不下的症状是**安静的**：全景检查那次永远轮不到，而看板上"没发现问题"
+    与"从来没查过"长得一模一样。
+    """
+    assert R._max_fires() == (
+        R.max_level1() + R.max_level2() + len(R._FORCED) + R.max_panorama()
+    )
+    assert R._max_fires() == 7

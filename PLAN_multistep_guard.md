@@ -340,7 +340,7 @@
 | `agent_tool_result_total` | counter | `tool` / `status` | **工具正确率**（缺口一）✅ 第一步已落地 |
 | `agent_tool_duration_seconds` | histogram | `tool` | 哪个工具慢 ✅ 第一步已落地 |
 | `agent_action_repeats_total` | counter | `tool` | 打转的直接信号 ✅ 第二步已落地 |
-| `agent_reflections_total` | counter | `trigger` / `verdict` | `trigger` ∈ tools/heavy/hops/repeat；`verdict` ∈ ok/problem ✅ 第三步已落地（调用**失败**时记在 `trigger="error"` 上，与"反思跑完了但结论是 ok"区分开） |
+| `agent_reflections_total` | counter | `trigger` / `verdict` | `trigger` ∈ tools/heavy/hops/repeat/panorama；`verdict` ∈ ok/problem ✅ 第三步已落地（调用**失败**时记在 `trigger="error"` 上，与"反思跑完了但结论是 ok"区分开） |
 | `agent_reflection_duration_seconds` | histogram | | 反思自己多慢 ✅ 第三步已落地 |
 | `agent_reflection_timeout_total` | counter | | 反思没跑完 ✅ 第三步已落地（超时单独计数：它指向**配置**，与"网关抖动"处置不同） |
 | `agent_reflection_late_total` | counter | | 结论没赶上（白跑）✅ 第三步已落地（它在涨 ⇒ `AGENT_REFLECT_TIMEOUT` 或阈值配得不合适） |
