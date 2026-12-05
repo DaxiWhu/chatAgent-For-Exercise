@@ -14,6 +14,10 @@
    （容器注入 / 测试临时改），后者是独立 CLI，不该为了一个变量把整个 app 拉起来。
 2. `APP_HOST/APP_PORT/APP_WORKERS/APP_RELOAD/APP_LOG_LEVEL` —— 在 `serve.py` 的
    argparse 默认值里读。它们只在"进程启动参数"这一层有意义，与请求期行为无关。
+3. `AGENT_LLM_MODEL/AGENT_LLM_API_KEY/AGENT_LLM_API_BASE` —— 在 `src/model_env.py`
+   里读（agent 链路要能脱离服务层单独跑：脚本、单测、CLI 不该为了读一条配置把
+   整个 `app` 拉起来）。本模块只 import 它的解析结果，**不**重复实现优先级 ——
+   两处各写一遍必然会漂移，而症状是"换了网关之后某类旁路调用还在打旧网关"。
 
 （历史例外 `DISCONNECT_POLL_INTERVAL` 已废弃删除：断连检测在 2026-09-29 改为
 sse_starlette 的 `client_close_handler_callable` 回调，不再有轮询间隔这个参数。）
@@ -31,6 +35,15 @@ sse_starlette 的 `client_close_handler_callable` 回调，不再有轮询间隔
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+#: agent 侧模型的优先级只有一处实现（`src/model_env.py`：AGENT_LLM_* 逐项回落
+#: 到 LLM_*）。这里 import 而不是再写一遍，是为了让"启动闸门 / 回显 / 健康检查"
+#: 与真正建 client 的那几个模块**不可能**读出不同的优先级。
+#:
+#: 依赖方向是 `app/ → src/`，允许；反过来的理由见 `src/observability.py`。
+from src.model_env import agent_model_config as _agent_model_config
+from src.model_env import agent_model_overrides
 
 
 def _env_bool(name, default=False):
@@ -763,6 +776,54 @@ PG_POOL_TIMEOUT = max(1, _env_int("PG_POOL_TIMEOUT", 5))
 # 不存在了，留一个只能取 true 的开关只会让人以为可以关。
 # 链路不可用（没装 SDK / 没配 Key）时 `app.main` 直接拒绝启动，见 `_assert_agents_ready`。
 
+# --------------------------------------------------------------------------
+# agent 侧模型（可选）：`AGENT_LLM_*` **逐项**覆盖上面的 `LLM_*`
+# --------------------------------------------------------------------------
+# 默认沿用 `MODEL_NAME` / `API_KEY` / `API_BASE`（与主链路同一份配置）。要把它接到
+# 另一个模型 / 网关上时填 `AGENT_LLM_*` —— agent 链路的**所有**模型调用都跟着换：
+# 主线 Runner、跨轮历史压缩、反思闸门、长记忆提炼（它们共用 `src/model_env.py`
+# 这一份解析）。RAG 旁路（embedding、`CONTEXTUAL_MODEL`）**不**跟着换：那是灌库
+# 链路，不是"agent 运行过程中要调用的模型"。
+#
+# ⚠️ 逐项回落而不是整组：只换 Key（同一网关续期 / 换额度）是正常操作，不该逼着把
+#    model / base 一起重写一遍。代价是"只换了 base 没换 model"这种半覆盖会让网关
+#    回 400（它不认识 `deepseek-chat`），所以启动日志会单独点名这种组合。
+# ⚠️ 优先级只有一处实现（`src/model_env.py`）：这里、启动闸门、健康检查、以及真正
+#    建 client 的几个模块读的是同一个函数，不会各读各的。
+_agent_model, _agent_key, _agent_base = _agent_model_config()
+
+AGENT_MODEL_NAME = _agent_model or MODEL_NAME
+AGENT_MODEL_API_KEY = _agent_key or API_KEY
+AGENT_MODEL_API_BASE = _agent_base or API_BASE
+#: 被**显式填写**的字段（`"model"` / `"api_key"` / `"base_url"`）。
+#: 用于启动回显与健康检查的回答："这个实例走的是自定义模型还是主链路那份配置"。
+AGENT_MODEL_OVERRIDES = agent_model_overrides()
+
+
+def _redact_url(url: str) -> str:
+    """回显用：去掉 URL 里的 ``user:password@``。
+
+    部分网关把令牌写在 userinfo 里（``https://token@host/v1``），而启动日志常被
+    转发到第三方系统 ⇒ 回显只能到 scheme/host/port/path。解析失败返回空串：
+    宁可少一行，也不把可能含凭证的原文打出去。
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        # 含 ``urlsplit`` 的"端口非法"（``Invalid port``）与百分号转义错误：
+        # 一个手滑的地址不该让**整个服务起不来**（回显只是诊断信息）。
+        return ""
+    if not host:
+        return ""
+    netloc = host if port is None else f"{host}:{port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+#: 启动日志里展示的 agent 模型地址（已去掉 userinfo）。
+AGENT_MODEL_API_BASE_ECHO = _redact_url(AGENT_MODEL_API_BASE)
+
 #: 资产落盘目录（PPT 大纲渲染、插图占位文件）。
 #: ⚠️ 默认**不是** `data/` —— 那是 RAG 语料目录，往里写文件会被灌库当成资料。
 AGENT_ASSET_DIR = _env_str("AGENT_ASSET_DIR", "var/agent_assets")
@@ -965,6 +1026,15 @@ def as_dict(runtime=None):
         "tracing": {"langfuse": bool(LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY),
                     "langsmith": bool(LANGSMITH_API_KEY)},
         "model": MODEL_NAME,
+        # agent 链路**实际**使用的模型：只在被显式覆盖时出现，且只有"哪些字段被
+        # 填了" + 去掉 userinfo 的地址，**不含密钥**。没有这个键就说明 agent 用的
+        # 是上面那个 `model`（主链路同一份配置）—— 省略比回显一份与主链路相同的
+        # 值更不容易被误读成"这里配过自定义模型"。
+        **({"agent_model": {
+            "overrides": list(AGENT_MODEL_OVERRIDES),
+            "model": AGENT_MODEL_NAME,
+            "base_url": AGENT_MODEL_API_BASE_ECHO,
+        }} if AGENT_MODEL_OVERRIDES else {}),
         "db": bool(DB_URL),
         "docs_dir": DOCS_DIR,
         # agent 链路：已经**没有开关**了（唯一作答路径，不可用就拒绝启动），

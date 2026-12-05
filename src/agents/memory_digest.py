@@ -35,6 +35,7 @@ import re
 from typing import Any
 
 from .. import observability
+from ..model_env import agent_model_config
 from .memory_store import MAX_CONTENT_CHARS
 
 __all__ = ["digest_above", "digest", "hard_cap", "reset_digest_state"]
@@ -121,15 +122,15 @@ def _timeout() -> float:
 
 
 def _model_config() -> tuple[str, str, str]:
-    """(model, api_key, base_url) —— 与主链路**同一组**环境变量。
+    """(model, api_key, base_url) —— agent 侧**生效**的模型配置。
 
-    刻意不引入第二套配置：同一个服务里两套模型变量是运维事故的常见来源，
-    而且提炼用的模型与主链路不同会让"记忆的措辞"和"回答的措辞"不一致。
+    走 ``src/model_env.py`` 的同一份优先级（``AGENT_LLM_*`` 逐项覆盖 ``LLM_*``）。
+    提炼与主线共用模型，是为了让"记忆的措辞"与"回答的措辞"保持一致；换网关时
+    也必须一起换，否则提炼会在旧网关上静默失败（只落一条 warning，记忆只是不被
+    压缩，看起来像"没触发"）。
     """
-    model = (os.getenv("LLM_MODEL", "") or "").strip() or "deepseek-chat"
-    key = (os.getenv("LLM_API_KEY", "") or "").strip()
-    base = (os.getenv("LLM_API_BASE", "") or "").strip()
-    return model, key, base
+    model, key, base = agent_model_config()
+    return model or "deepseek-chat", key, base
 
 
 def _client_or_none() -> Any:

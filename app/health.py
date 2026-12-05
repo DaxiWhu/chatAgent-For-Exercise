@@ -46,10 +46,18 @@ def _timed(fn, *args, **kwargs):
 
 
 def _check_llm() -> tuple[bool, str]:
-    """检查 LLM 关键配置是否就位（只查配置，不发请求）。"""
-    if not config.API_KEY:
-        return False, "LLM_API_KEY 未配置"
-    return True, f"model={config.MODEL_NAME}"
+    """检查 agent 模型的关键配置是否就位（只查配置，不发请求）。
+
+    查的是**agent 生效值**（``config.AGENT_MODEL_*``，``AGENT_LLM_*`` 填了就以它
+    为准）。agent 链路是唯一作答路径：只配了主链路 Key、却没给自定义网关配 Key
+    的实例同样"每个请求都答不出来"，而 readiness 报绿 —— 这种"绿着不能答"最难发现。
+    """
+    if not config.AGENT_MODEL_API_KEY:
+        return False, "AGENT_LLM_API_KEY / LLM_API_KEY 均未配置"
+    detail = f"model={config.AGENT_MODEL_NAME}"
+    if config.AGENT_MODEL_OVERRIDES:
+        detail += f"（自定义覆盖：{', '.join(config.AGENT_MODEL_OVERRIDES)}）"
+    return True, detail
 
 
 def _check_db() -> tuple[bool, str]:

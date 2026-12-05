@@ -58,6 +58,10 @@ _MUST_SCRUB = (
     "APP_VERSION",        # 空串会让 FastAPI(version="") 直接断言失败
     "DB_URL",             # 非空 ⇒ 测试会去连真库
     "LLM_API_KEY",      # 非空 ⇒ 测试会真调模型
+    # agent 侧模型的覆盖项（`src/model_env.py`）。非空 ⇒ agent 链路会去打开发机
+    # 上那个自定义网关（而且用的是**另一份** Key），本地红、CI 绿的典型来源。
+    "AGENT_LLM_API_KEY",
+    "AGENT_LLM_API_BASE",
     # RAG 链路侧（由 `src/rag/*` 读取）：非空会换掉检索后端 / 去连真实向量库，
     # 实测 `RAG_VECTOR_STORE=qdrant` 会改掉 test_eval_answer 的门禁结论。
     "RAG_VECTOR_STORE",

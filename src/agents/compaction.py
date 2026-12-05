@@ -108,6 +108,7 @@ from typing import Any
 
 from .. import observability
 from ..envutil import env_float, env_int
+from ..model_env import agent_model_config
 from . import history_budget, memory_store
 from .compaction_store import InMemoryCompactionStore
 from .history_budget import count_tokens, history_token_limit, is_user_item
@@ -342,9 +343,15 @@ def _content_text(content: Any) -> str:
 
 
 def _item_text(item: Any) -> str:
-    """一个条目的可读文本（带角色/类型前缀，写摘要时才分得清谁说了什么）。"""
+    """一个条目的可读文本（带角色/类型前缀，写摘要时才分得清谁说了什么）。
+
+    ``type`` 是 SDK 消息条目的字段，``kind`` 是记忆候选块（``_parse_candidates``
+    的产出，值如 ``project`` / ``decision``）的字段。两个都认：只认前者时同一条
+    记忆候选会被渲染成 ``?: ...``，在摘要里看不出它是什么，与 ``_absorb_candidates``
+    对这些块的处理口径也对不上。
+    """
     if isinstance(item, dict):
-        kind = item.get("type")
+        kind = item.get("type") or item.get("kind")
         if kind == "function_call":
             return f"[工具调用 {item.get('name') or ''}] {_content_text(item.get('arguments'))}"
         if kind == "function_call_output":
@@ -386,7 +393,10 @@ def _keep_from_by_tokens(items: list[Any], *, budget: int, cap: int) -> int | No
 
     两条下限同时满足：
 
-    * **至少留最后一轮**：丢掉它等于模型连用户刚说的话都看不到，而请求照常 200；
+    * **至少留最后一轮**：丢掉它等于模型连用户刚说的话都看不到，而请求照常 200。
+      实现上就是循环里 ``if idx and ...`` 的那个 ``idx``：最新一轮（``idx == 0``）
+      先记进 ``total`` 再轮到预算判断，所以 ``budget=0`` 也切不掉它 —— 这是**故意
+      的短路**，别当成"预算没生效"的漏判；
     * **不超过 ``cap`` 轮**：配置项仍然作上限，避免"每轮都很短"时留下几十轮
       （那会让摘要的覆盖范围永远推不动，压缩形同虚设）。
     """
@@ -735,15 +745,17 @@ _failure_logged = False
 
 
 def _model_config() -> tuple[str, str, str]:
-    """(model, api_key, base_url) —— 与主链路**同一组**环境变量。
+    """(model, api_key, base_url) —— agent 侧**生效**的模型配置。
 
-    刻意不引入第二套模型配置：两处用不同模型会让摘要口径漂，而"同一个服务里两个
-    模型变量"是运维事故的常见来源（``src/agents/runtime.py`` 里同一条理由）。
+    走 ``src/model_env.py`` 那一份优先级（``AGENT_LLM_*`` 逐项覆盖 ``LLM_*``）：
+    主线 Runner、本轮压缩、反思闸门、长记忆提炼必须用同一个模型，否则换网关之后
+    会出现"主链路正常、压缩还在打旧网关"这种只落一条 warning 的偏差。
+
+    这里只补默认模型名：摘要 client 在 base 为空时会走 SDK 默认地址，模型名却
+    必须有值（历史上就是 ``deepseek-chat``，保持既有行为）。
     """
-    model = (os.getenv("LLM_MODEL", "") or "").strip() or "deepseek-chat"
-    key = (os.getenv("LLM_API_KEY", "") or "").strip()
-    base = (os.getenv("LLM_API_BASE", "") or "").strip()
-    return model, key, base
+    model, key, base = agent_model_config()
+    return model or "deepseek-chat", key, base
 
 
 def _client_or_none() -> Any:
@@ -1099,8 +1111,8 @@ class CompactingSession:
             return await self._inner.clear_session(*args, **kwargs)
 
     # -- 压缩入口 ----------------------------------------------------------
-    async def run_compaction(self, args: Any = None) -> None:
-        """执行一次压缩（**与官方同名**）。
+    async def run_compaction(self, args: Any = None) -> int:
+        """执行一次压缩（**与官方同名**），返回本次新覆盖的条目数。
 
         ⚠️ 名字照抄官方，但**当前不会被 SDK 调用**：SDK 的调用点是
         ``if response_id and is_openai_responses_compaction_aware_session(session)``，
@@ -1109,8 +1121,13 @@ class CompactingSession:
 
         本项目的触发由两个固定入口自己做（``compact_session_history`` 与
         ``compact_for_window``），它们都最终走到这里。
+
+        官方协议里这个方法是 ``-> None``，这里返回 int 是**兼容的超集**：官方
+        调用点不看返回值，而本项目的两个入口都要知道"这次到底压掉了几条"。
+        以前这里吞掉返回值，于是按返回值判断的调用方永远读到 None（= 以为没压），
+        而实际可能已经写了压缩记录 —— 症状是"压缩明明在跑，监控说一次都没压"。
         """
-        await compact_session_history(self.session_id, session=self)
+        return await compact_session_history(self.session_id, session=self)
 
 
 async def compact_session_history(session_id: str, *, session: Any = None,

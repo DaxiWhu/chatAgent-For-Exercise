@@ -293,16 +293,24 @@ def _note_failure(exc: BaseException) -> None:
     为什么"只打第一条日志、其余只计数"：后端起不来时**每条请求**都会走到这里，
     全量打日志就是一次自我制造的日志放大（几百 QPS 下能把日志盘打满，
     而排查所需信息第一条就有了）。计数去重报，日志去首条。
+
+    两件事必须分开，混在一起就会有一头是错的：
+
+    * **可用性标志**（``_backend_ok``）看"这一次操作到底成没成" —— 任何异常都算
+      没成，都要翻 False。以前只在"连不上"时翻，于是一条 SQL 错（列名写错、
+      迁移没跑）之后健康检查仍报"历史就绪"，而每轮都在丢上文 —— 假绿灯比红灯贵；
+    * **冷却**（``_retry_after``）只看"连不上" —— 坏语句不该让所有人的跨轮历史
+      静默停摆 15 秒，那是把局部问题放大成全局故障。
+
+    恢复由成功路径负责（``load_items`` / ``clear_session`` / ``ping_session_backend``
+    成功时翻回 True），否则一次偶发错误会让标志一直停在 False。
     """
     global _failure_logged, _retry_after, _backend_ok
     observability.counter("agent_session_errors_total", kind=type(exc).__name__)
     cooldown = _error_cooldown()
+    # ★ 任何失败都意味着"这条链现在拿不到历史"，标志必须翻掉 —— 见 docstring。
+    _backend_ok = False
     if _is_connectivity_error(exc):
-        # ★ 连不上 ⇒ 后端**不可用**，必须翻掉这个标志。
-        # 不翻的话 `/health/ready` 会一直报"历史就绪"，而实际每轮都在丢上文 ——
-        # 原因很简单：`session_for` 只**构造**对象（懒连接，不碰库）就把标志置了
-        # True，真正的失败发生在之后的 `get_items`，那里以前只记日志、不改状态。
-        _backend_ok = False
         if cooldown > 0:
             # 只对"连不上"上冷却。SQL 写错也冷却的话，一条坏语句就能让所有人的
             # 跨轮历史静默丢 15 秒，局部问题被放大成全局故障。
@@ -388,7 +396,10 @@ def session_for(session_id: str) -> Any:
         _note_failure(e)
         return None
 
-    _backend_ok = True
+    # 这里**不置 True**：``_build`` 只构造对象（懒连接，一次库都不碰），成功什么
+    # 都证明不了 —— 可用性只在 ``load_items`` / ``clear_session`` / ``ping`` 真的
+    # 碰过库并成功之后才算数。以前在这里置 True，于是"建对象成功、取历史失败"
+    # 期间标志会短暂地报可用（假绿灯的另一种形态）。
     _sessions[sid] = built
     while len(_sessions) > _CACHE_MAX:
         _sessions.popitem(last=False)
@@ -405,6 +416,7 @@ async def load_items(session_id: str) -> list[Any]:
     降级口径与 ``session_for`` 一致：没有后端 / 读失败都返回空列表，不上抛。
     "拿不到历史"不该让一个只读端点变成 500。
     """
+    global _backend_ok
     sid = (session_id or "").strip()
     if not sid:
         return []
@@ -423,6 +435,9 @@ async def load_items(session_id: str) -> list[Any]:
     except Exception as e:  # noqa: BLE001  后端不可用 ⇒ 按"没有历史"处理
         _note_failure(e)
         return []
+    # 一次真读成功 ⇒ 后端恢复可用。少了这一步，`_note_failure` 翻成 False 之后
+    # 只有重启或一次 ping 才能翻回来，而偶发错误看起来会像"永久故障"。
+    _backend_ok = True
     return list(items or [])
 
 
@@ -444,6 +459,7 @@ async def clear_session(session_id: str) -> bool:
     调用方（``app/main.py`` 的删除端点）**不把失败当致命**：删除是幂等的，
     明细里如实告诉调用方每一项到底删掉没有，比抛出去让整个请求失败更有用。
     """
+    global _backend_ok
     sid = (session_id or "").strip()
     if not sid:
         return False
@@ -459,8 +475,13 @@ async def clear_session(session_id: str) -> bool:
         return False
     except Exception as e:  # noqa: BLE001  后端不可用时按"没清掉"记
         _note_failure(e)
+        # 与超时分支同一个理由（那条靠 `_drop_engine` 清掉缓存）：清空失败的对象
+        # 不能留在缓存里被下一轮继续复用 —— 那份上下文已经承诺要删，失败也不该
+        # "再活一轮"。丢掉引用只是下次重建，代价远小于把已承诺删除的上下文喂回去。
+        _sessions.pop(sid, None)
         return False
     _sessions.pop(sid, None)
+    _backend_ok = True
     return True
 
 

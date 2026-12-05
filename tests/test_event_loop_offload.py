@@ -17,6 +17,8 @@ A. **路由处理器里 `async def` 必须真的含 `await`**。
    若一个端点函数体里一个 `await` 都没有，`async` 对它是装饰性的，唯一实际
    效果是把阻塞直接压上事件循环 —— 这种端点应当写 `def`，交给 anyio 线程池。
    （本轮把 21 个这样的端点改回了 `def`。）
+   唯一例外是 `ASYNC_NO_AWAIT_JUSTIFIED` 里逐条给理由的：它防的是"把**同步阻塞**
+   压上循环"，一个只返回常量、零 IO 的端点反过来还省掉一次线程池跳转。
 
 B. **`async def` 体内不得直接调用已知的同步存储/闸门**。
    它们必须先被 `_off(...)` 包起来（`asyncio.to_thread`）。注意正确写法
@@ -73,6 +75,15 @@ ALLOWED: set[tuple[str, str]] = {
     ("lifespan", "_ACCOUNTS.seed_if_empty"),
 }
 
+# 不变量 A 的精确豁免：路由名 → 理由。与 `ALLOWED` 同一条纪律 —— 必须逐条给
+# 理由、且由反向锁证明"这条豁免仍被真实命中"，不做"整类放行"。
+ASYNC_NO_AWAIT_JUSTIFIED: dict[str, str] = {
+    # 实测见 deploy/AGENT_PERF.md §七：同机 c=1 压测 302 → 405 req/s、P50 3.18 → 2.52 ms。
+    # 它只返回一个常量字典、没有任何阻塞 IO，不变量 A 要防的"同步阻塞压上循环"不适用；
+    # 反过来写成 `def` 会让每个探针请求都跳一次 anyio 线程池（liveness 是最该便宜的端点）。
+    "health_live": "常量响应、零阻塞 IO；async 省掉线程池跳转（AGENT_PERF.md §七实测）",
+}
+
 # HTTP 动词，用来认"这个函数是路由处理器"。
 VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "api_route"}
 
@@ -121,13 +132,32 @@ def test_route_handlers_declared_async_actually_await() -> None:
     """
     offenders = [f"{n.name}（第 {n.lineno} 行）"
                  for n in _async_defs(_main_ast())
-                 if _is_route_handler(n) and not _has_await(n)]
+                 if _is_route_handler(n) and not _has_await(n)
+                 and n.name not in ASYNC_NO_AWAIT_JUSTIFIED]
 
     assert not offenders, (
         "以下路由声明为 `async def` 但函数体里没有任何 `await`，"
         "`async` 对它们只是装饰性的、唯一效果是把同步阻塞压在事件循环上。"
         "请改成 `def`（交给 anyio 线程池）：\n  " + "\n  ".join(offenders)
     )
+
+
+def test_async_without_await_exemptions_are_still_needed() -> None:
+    """反向锁：不变量 A 的豁免必须仍被真实命中，且理由非空。
+
+    豁免是门禁上的洞。代码改成规范写法（或函数被删）之后，豁免若还留着，就只是
+    在允许"任意函数叫这个名字就可以不 await"—— 而那正是门禁要拦的形态。
+    """
+    hit = {n.name for n in _async_defs(_main_ast())
+           if _is_route_handler(n) and not _has_await(n)}
+    stale = sorted(set(ASYNC_NO_AWAIT_JUSTIFIED) - hit)
+    assert not stale, (
+        "以下豁免已不再被任何真实路由命中（已改规范写法或函数被删），"
+        "请从 ASYNC_NO_AWAIT_JUSTIFIED 中删除：\n  " + "\n  ".join(stale)
+    )
+    blank = sorted(name for name, reason in ASYNC_NO_AWAIT_JUSTIFIED.items()
+                   if not reason.strip())
+    assert not blank, f"以下豁免没有写理由，等于整类放行：{blank}"
 
 
 def test_async_bodies_do_not_call_sync_storage_directly() -> None:

@@ -45,13 +45,23 @@ def test_readiness_degraded_when_one_check_fails(monkeypatch):
 
 
 def test_readiness_reports_missing_llm_key(monkeypatch):
+    """**agent 生效的那份** Key 也没有 ⇒ readiness 红，且点名两个变量。
+
+    2026-11-17 起判定口径从 `config.API_KEY` 换成 `config.AGENT_MODEL_API_KEY`
+    （= `AGENT_LLM_API_KEY`，未填时回落 `LLM_API_KEY`）：只配了自定义网关 Key 的
+    实例是**能答**的，不能因为主链路那一项空着就报红；反过来，只配了主链路 Key
+    的实例仍然绿（逐项回落）。
+    """
     monkeypatch.setattr(config, "API_KEY", "")
+    monkeypatch.setattr(config, "AGENT_MODEL_API_KEY", "")
     monkeypatch.setattr(health, "_check_db", lambda: (True, "stub"))
     monkeypatch.setattr(health, "_check_vector_store", lambda: (True, "stub"))
 
     ok, body = health.readiness()
     assert not ok
-    assert "LLM_API_KEY" in body["checks"]["llm"]["detail"]
+    detail = body["checks"]["llm"]["detail"]
+    assert "LLM_API_KEY" in detail
+    assert "AGENT_LLM_API_KEY" in detail, "报错必须点名自定义模型那个键，否则用户不知道该填哪个"
 
 
 def test_db_check_skipped_without_db_url(monkeypatch):

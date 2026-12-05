@@ -77,3 +77,14 @@ def env_float(name: str, default: float, *, lo=None, hi=None) -> float:
                             name, raw, default)
             value = default
     return _clamp(float(value), lo, hi, name)
+
+
+def env_str(name: str, default: str = "") -> str:
+    """读字符串环境变量；未设置或空串时回落到 `default`（两端去空白）。
+
+    为什么空串也回落到默认：`.env` 里写 `AGENT_MCP_SANDBOX=` 的意图几乎总是
+    "这一项先不管"，而不是"把档位设成空字符串"；空串流进分支判断会让每个
+    ``if mode == "strict"`` 都落空，表现成"配置了但没生效"。
+    """
+    raw = (os.getenv(name, "") or "").strip()
+    return raw or default

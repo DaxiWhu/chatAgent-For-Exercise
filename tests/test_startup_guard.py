@@ -55,7 +55,15 @@ _NO_DOTENV = "import dotenv; dotenv.load_dotenv = lambda *a, **k: False;"
 def _run(code: str, cwd: Path, env_overrides: dict) -> subprocess.CompletedProcess:
     env = {**os.environ, **_BASE_ENV}
     # 先清掉所有可能"救活"这条链路的键，再按用例需要加回去。
-    for key in ("LLM_API_KEY", "AGENTS_ENABLED"):
+    # 注意 AGENT_LLM_*：别的用例导入 app.main 时它的模块级 load_dotenv()
+    # 会把 .env 灌进本进程的 os.environ，子进程会继承 —— 那同样是"有 Key"。
+    for key in (
+        "LLM_API_KEY",
+        "AGENTS_ENABLED",
+        "AGENT_LLM_API_KEY",
+        "AGENT_LLM_API_BASE",
+        "AGENT_LLM_MODEL",
+    ):
         env.pop(key, None)
     env.update(env_overrides)
     env["PYTHONPATH"] = str(ROOT)
@@ -90,6 +98,29 @@ def test_starts_when_api_key_is_present(tmp_path):
     got = _run("import app.main", tmp_path, {"LLM_API_KEY": "sk-test-not-a-real-key"})
 
     assert got.returncode == 0, f"配了 Key 仍然起不来：\n{got.stdout}\n{got.stderr}"
+
+
+def test_agent_llm_keys_alone_are_enough(tmp_path):
+    """只配 ``AGENT_LLM_*``（主链路 Key 留空）也应起得来，且**用的是 agent 那份**。
+
+    就绪判定若仍盯着 ``LLM_API_KEY``，这条会红 —— 而现象与"没配任何 Key"完全一样，
+    用户明明配了自定义模型却起不来。顺带钉住 ``_MODEL``（主链路那个 ChatOpenAI
+    实例）也走生效值：它虽是遗留对象，但空 Key 会在导入期直接抛错。
+    """
+    got = _run(
+        "import app.main as m; print('MODEL=', m._MODEL.model_name)",
+        tmp_path,
+        {
+            "AGENT_LLM_MODEL": "agent-model",
+            "AGENT_LLM_API_KEY": "sk-agent-not-a-real-key",
+            "AGENT_LLM_API_BASE": "http://127.0.0.1:9/v1",
+        },
+    )
+
+    assert got.returncode == 0, f"只配了 AGENT_LLM_* 仍然起不来：\n{got.stdout}\n{got.stderr}"
+    assert "MODEL= agent-model" in got.stdout, (
+        f"主链路的 ChatOpenAI 没用 agent 生效值：\n{got.stdout}"
+    )
 
 
 def test_agents_enabled_knob_is_gone(tmp_path):

@@ -442,7 +442,7 @@
     },
     "/health/live": {
       "get": {
-        "description": "存活探针：只反映本进程，不查任何外部依赖（失败才应重启容器）。",
+        "description": "存活探针：只反映本进程，不查任何外部依赖（失败才应重启容器）。\n\n刻意写成 ``async def``：它只返回一个常量字典，没有任何阻塞 IO。\n写成同步函数会让每个探针请求都跳一次 anyio 线程池（GIL 下并发不涨、\n单请求多约 2 ms），而 liveness 探针是**最该便宜**的端点 ——\n实测（`deploy/AGENT_PERF.md` §七）：同机压测 c=1 时 302 → 405 req/s、\nP50 3.18 → 2.52 ms。``/health/ready`` 则必须保持同步 —— 它真的要查库与向量后端。",
         "operationId": "health_live_health_live_get",
         "responses": {
           "200": {

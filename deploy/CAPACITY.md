@@ -79,6 +79,11 @@ python scripts/bench_local.py --baseline scripts/bench_baseline.json     # 下�
 
 ## 二、端到端压测（**尚未执行**）
 
+> 框架侧的开销已经单独量过（零模型延迟）：一轮 agent run **9.06 ms**，其中
+> 本项目自己的代码只占 2.4%、SDK 占 33%、标准库占 28.8%；单进程吞吐天花板
+> 143/s，而一次真实回复 3.49 s ⇒ 框架占 0.26%。详见 `deploy/AGENT_PERF.md`。
+> 下面这节要量的是**叠加真实模型之后**的端到端数字，两者不要混着引用。
+
 需要：一个运行中的实例 + 真实模型密钥 + 一笔**被批准过的**模型花费。
 
 > 2026-10-04 复核：**密钥这一项已经就位** —— `.env` 里的 `LLM_API_KEY` 与 `.env.example`
@@ -240,6 +245,9 @@ N 副本"横向扩，而不是调大 worker 数 —— 后者会让每个进程�
 
 ## 五、待补清单
 
+- [x] **agent 链路框架开销**（2026-11-17 实测：9.06 ms/轮、我们自己的代码 2.4%、
+      吞吐天花板 143/s、内存 +1.0 MB / 150 次）—— 见 `deploy/AGENT_PERF.md`，
+      门禁 `python scripts/bench_agent.py --check`
 - [ ] 端到端压测三组数字（`/health/live`、真实对话、断连对照），填进上面的模板
 - [ ] 记录上游模型的并发上限与首 token 时间的实测分布
 - [ ] 用实测值回填 `RATE_LIMIT_PER_MINUTE` 与 `USER_DAILY_TOKEN_QUOTA`
