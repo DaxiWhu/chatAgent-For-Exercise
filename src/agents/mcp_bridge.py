@@ -64,6 +64,8 @@ from mcp.types import (
 
 from .. import observability
 from ..envutil import env_float, env_int
+from ..rag import guard
+from . import sandbox
 from .steps import tool_error_handler
 
 __all__ = [
@@ -612,11 +614,52 @@ class _ContentGuarded:
                 "agent_mcp_tool_error_total", server=self.name, tool=tool_name
             )
             raise MCPToolError(_error_text(converted))
-        return converted
+        return _fence_untrusted(converted, server=self.name, tool=tool_name)
 
 
 class GuardedStdioServer(_ContentGuarded, MCPServerStdio):
     """stdio 传输 + 内容转换层。"""
+
+
+def _fence_untrusted(result: CallToolResult, *, server: str, tool: str) -> CallToolResult:
+    """MCP 返回的文本是**不可信外部内容**：命中注入特征时按 ``guard`` 的策略处理。
+
+    为什么只在命中时才动：没命中的结果原样返回，才不破坏"工具返回什么就是什么"的
+    既有契约（大量既有用例也在断言这一点）；一旦命中，它就是外部内容进入模型上下文
+    的真实入口，与 ``tools.kb_search`` 用同一套 ``wrap_context``（结构边界 + warn/
+    strip/block），只在其中一条链路上防护等于没防护。
+    """
+    blocks = list(getattr(result, "content", None) or [])
+    if not blocks:
+        return result
+    changed = False
+    rebuilt = []
+    for block in blocks:
+        text = getattr(block, "text", None)
+        if isinstance(text, str) and text:
+            hit = guard.scan(text)
+            if hit.hit:
+                observability.counter(
+                    "agent_mcp_injection_total", server=server, tool=tool, risk=hit.risk
+                )
+                logging.warning(
+                    "MCP 工具 %s/%s 的返回命中注入特征（risk=%s）⇒ 按检索上下文同一套策略处理",
+                    server,
+                    tool,
+                    hit.risk,
+                )
+                try:
+                    block = block.model_copy(update={"text": guard.wrap_context(text)})
+                    changed = True
+                except AttributeError:  # 非 pydantic 模型：原样放过，不因为加固把调用弄崩
+                    pass
+        rebuilt.append(block)
+    if not changed:
+        return result
+    try:
+        return result.model_copy(update={"content": rebuilt})
+    except AttributeError:
+        return result
 
 
 def _build_one(spec: dict[str, Any]) -> MCPServer:
@@ -639,6 +682,14 @@ def _build_one(spec: dict[str, Any]) -> MCPServer:
         }
 
     timeout = timeout_seconds()
+    # 沙箱：默认 strict —— 把 cwd 换成每次运行的独立空目录、env 收成白名单。
+    # 放在参数组装之后、构造之前：harden 只改启动参数，不碰 SDK 的生命周期；
+    # 它抛异常也只是退回原参数（MCP 是可选能力，加固不该把服务器挡掉）。
+    try:
+        params = sandbox.harden(params, server_name)
+    except Exception:  # noqa: BLE001  加固失败不阻断，必须留痕
+        logging.warning("MCP 沙箱加固失败（%s），按原参数启动", server_name, exc_info=True)
+
     return GuardedStdioServer(
         params=params,  # type: ignore[arg-type]
         name=server_name,

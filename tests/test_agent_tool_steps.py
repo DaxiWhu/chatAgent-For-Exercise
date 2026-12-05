@@ -650,6 +650,9 @@ def test_all_tools_that_can_fail_install_a_handler():
     #    2026-11-04 加了 recall_memory：查库 / 查索引都会失败，而且它的失败**不能**
     #    伪装成"没有相关记忆"（那会让模型断言"用户没说过这件事"）—— 正是必须走
     #    错误处理函数的典型。
+    #    2026-12-05 加了 update_plan / finish_step：**被拒**是它们的正常输出（计划
+    #    不合格要退回模型），而"被拒"必须走同一条出口才能进步骤清单、才能被统计到
+    #    `agent_plan_rejected_total{reason}` —— 换成默认格式化函数，拒绝就成了静默。
     assert {n for n, t in on_frontline.items() if installed(t)} == expected | {
         "save_text_asset",
         "deliver",
@@ -660,6 +663,8 @@ def test_all_tools_that_can_fail_install_a_handler():
         "remember",
         "forget",
         "recall_memory",
+        "update_plan",
+        "finish_step",
     }
 
 

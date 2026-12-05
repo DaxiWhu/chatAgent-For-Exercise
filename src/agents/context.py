@@ -48,6 +48,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .plan import Plan
+from .planreview import ReviewState
 from .reflection import ReflectionState
 from .steps import StepLog
 
@@ -269,6 +271,26 @@ class TaskContext:
     ⚠️ 也不进任何持久化：会话历史才是跨轮唯一来源，这里再存一份必然与它漂。
     """
 
+    plan: Plan | None = None
+    """本次运行的**显式计划**（``update_plan`` 写入，见 ``plan`` 模块）。
+
+    为什么是上下文而不是"提示词里让模型列一下"：列在正文里的计划会被压缩吃掉、
+    也不可判定；放在这里的三件事同时成立 —— 每一步都有 ``expect`` 与 ``result``
+    可以核对、交付时能算出完成度、审批中断恢复时能跟着现场一起存回来。
+
+    ⚠️ ``None`` 表示**没有计划**，不是"空计划"：短任务本来就不必规划（用户口径），
+    所以"没规划"是正常状态，任何地方都不要把它当成缺步骤报错。
+    ⚠️ 不跨轮、不持久化（除审批快照）：它是本次运行的脚手架。
+    """
+
+    plan_review: ReviewState | None = None
+    """本轮的**计划修订记账**（已应用几次、连续被拒几次，见 ``planreview``）。
+
+    为什么不挂在 ``Plan`` 上：``deny`` 的语义是"计划保持原样"，而 ``Plan.as_dict()``
+    会进 SSE 与审批快照 —— 把"被拒了几次"写进去，等于每次拒绝都让计划变一次，"逐
+    字节不变"这条断言就不成立了。记账属于这一次运行，不属于计划本身。
+    """
+
     asset_dir: Path = field(default_factory=lambda: Path("var/agent_assets"))
     """落盘资产的目录（PPT 大纲渲染、插图占位文件）。"""
 
@@ -297,6 +319,18 @@ class TaskContext:
 
     notes: list[str] = field(default_factory=list)
     """跨 agent 的备注（排查用）。"""
+
+    observed: dict[str, str] = field(default_factory=dict)
+    """本次运行里**已经读过**的项目文件：相对路径 -> 读到的正文。
+
+    为什么按 run 记、而不是信任模型"我读过"：覆盖写必须比对"读到的原文"与磁盘
+    现状（见 ``workspace.Workspace.write(require_observed=True)``），否则模型可以
+    凭记忆整段重写，把别人这几轮的修改一起覆盖掉。
+
+    ⚠️ 它**不跨轮**：每轮 runner 新建 ``TaskContext``。跨轮保留等于"很早以前读过"
+    也算数 —— 那时读到的内容早就不是现在的了。
+    ⚠️ 不持久化、不进 state：它只是本 run 的一致性凭据，体积还可能很大（正文）。
+    """
 
     rendered: set[str] = field(default_factory=set)
     """已经做过的**确定性步骤**（幂等标记，如 ``"slides"``）。

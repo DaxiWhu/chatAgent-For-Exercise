@@ -1248,6 +1248,36 @@ curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_task_outcome_total'
 - 先看 `problem` 标签再动手：它回答"退的是什么问题"，停因回答"为什么退不了"，
   两个维度缺一个就会改错地方。
 
+#### `AgentGuardNotArmed`（warning，10m）—— 闸门没落，所以"没告警"不等于没问题
+（`agent_guard_unset_total > 0`）
+
+本组唯一一条**盯配置**的告警。`AGENT_MULTISTEP_GUARD` / `AGENT_RUN_TOKEN_BUDGET` /
+`AGENT_RUN_TIMEOUT_SECONDS` 三项都默认关，于是最典型的线上形态是"代码齐了、文档写了、
+看板全绿" —— 而长任务实际只受 `AGENT_MAX_TURNS`（12 圈）约束：没有中途介入、没有成本
+上限、没有时长上限。
+
+它和 `AgentRevertFrequent` / `AgentGuardStopFrequent` 是**互补**关系：那两条只有在闸门
+开着时才可能有序列，所以它们的静默有两种含义（"没出问题" / "根本没开闸"），这一条专门
+负责把后一种喊出来。
+
+```bash
+# 实际生效的值（没写 / 0 / 写错值 都算没落闸）
+docker compose --env-file .env -f deploy/app/docker-compose.yml exec app-stable \
+  env | grep -E 'AGENT_MULTISTEP_GUARD|AGENT_RUN_TOKEN_BUDGET|AGENT_RUN_TIMEOUT_SECONDS'
+# 指标口径（启动时各 +1，进程生命周期内不变）
+curl -s --noproxy '*' localhost:8000/metrics | grep 'agent_guard_unset_total'
+```
+- `switch="multistep_guard"` ⇒ 反思三级全不生效。**先开第 1 级**：配
+  `AGENT_MULTISTEP_GUARD=1` + `AGENT_REFLECT_MAX_LEVEL2=0`（只提醒、不撤回），两个无条件
+  检查点（第 2 个动作之后、交付那一刻）仍然生效。
+- `switch="token_budget"` ⇒ 一次运行没有成本上限。建议从 `200000` 起，先看
+  `agent_run_tokens_total` 的分布再收紧；⚠️ 上游不回 `usage` 时它不生效（看
+  `agent_run_tokens_unmeasured_total`）。
+- `switch="run_timeout"` ⇒ 没有墙钟上限。建议 `600`；它与 token 预算独立，两个都该有。
+
+改完重启才会归零（counter 在启动时计一次）。想"有意不开"也必须留记录：把结论写进
+`PRODUCTION_CONFIG.md` 的评审记录，再按记录处理这条规则 —— 否则下一个人会把静默当成正常。
+
 #### `AgentRunTimeoutFrequent`（warning，30m 内 > 0 次）
 
 一次运行撞到了**墙钟上限**（`AGENT_RUN_TIMEOUT_SECONDS`）。它是终止性事件：这一轮

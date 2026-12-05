@@ -113,9 +113,12 @@ from . import (
     deadline,
     fallback,
     memory,
+    plan,
     reflection,
+    retro,
     runtime,
     supplements,
+    toolselect,
 )
 
 # ⚠️ 会话后端按**模块**访问（2026-11-06 改）
@@ -823,6 +826,12 @@ async def run_agent(
             approved=resume.approved,
             reason=resume.reason,
         )
+        # ★ 计划要跟着现场回来（2026-12-05）：恢复会新起一个 TaskContext
+        #   （`context_override`），计划不搬过来的话，模型一回来就"没有计划"，
+        #   交付时的完成度提醒与 finish_step 会**静默失效** —— 那种失败没有任何
+        #   报错，只有"提醒怎么不出现了"这种要读代码才能发现的现象。
+        if context.plan is None:
+            context.plan = plan.restore(approval.carried_plan(resume.snapshot))
     else:
         session = session_for(session_id)
         run_input = _build_input_items(prompt, context, session, append_prompt)
@@ -838,6 +847,14 @@ async def run_agent(
         # 只能读上下文 —— 现读的话拿到的是"已经跑了几步之后"的上下文，与判据同源
         # 就没意义了（它必须与"这一步为什么被做"对齐，不是与被判的那一刻对齐）。
         context.goal = _goal_of(prompt, context)
+        # ★ 检索式动态加载（2026-12-05）：按本轮目标裁剪要暴露的工具清单。
+        #   放在**这里**（运行开始、目标定格之后）而不是 ``frontline`` 的模块级单例上：
+        #   那是进程内共享对象，原地改 ``.tools`` 会让这一次裁剪泄漏到下一轮，而且
+        #   再也还原不回去。``off``（默认）时 ``narrow`` 原样返回**同一个对象** ⇒
+        #   行为与改造前逐字节相同（见 ``toolselect`` 模块 docstring）。
+        #   ⚠️ 恢复（``resume``）那条分支不裁：输入是"被打断的运行现场"，现场里已经
+        #   带着当时那一批工具调用的记录，换一批工具会让 SDK 认不出已有的调用。
+        agent = toolselect.narrow(agent, context.goal)
         # ★ 长期记忆：**一轮只处理一次**（2026-11-04）。
         # 在这里写进会话，而不是每次模型调用现插一条（见 ``memory`` 模块 docstring）。
         # 放在 ``Runner.run`` 之前是必须的：写进去的那条要作为**输入的一部分**被读到，
@@ -1028,6 +1045,15 @@ async def run_agent(
     # ⚠️ 必须与 `_report_run_metrics` 用**同一份**切片：分成两次 replace 迟早会有一处
     # 忘了减 before，表现是"某个 agent 的成本偏高"，而两次读数都"看起来正常"。
     budget.report(slice_of_run, agent=getattr(agent, "name", ""))
+
+    # ★ 复盘沉淀（2026-12-05）：异常收尾时把"卡在哪"写成一句记忆，下次还能想起来。
+    #   放在指标之后：先记账，再决定要不要留话。``retro.note`` 自己吞掉所有失败
+    #   （写记忆失败只 warning），这里再包一层是因为"熔断路径上抛异常"的代价是
+    #   用户收到一条错误报告 —— 那比不写复盘糟得多。
+    try:
+        retro.note(context, exit_reason=exit_reason)
+    except Exception:  # noqa: BLE001
+        logging.debug("复盘写入异常（已忽略）", exc_info=True)
 
     # 交付物：``passed`` 已经含 ``review_failed``（评审没过照样交，见上），
     # 这里额外放行的只剩 ``max_turns`` —— 它可能已经写出了完整答复，只是没收敛；

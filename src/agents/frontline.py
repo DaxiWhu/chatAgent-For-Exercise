@@ -70,6 +70,7 @@ from .steps import tool_error_handler
 from .tools import (
     calculate,
     deliver,
+    finish_step,
     forget,
     get_current_time,
     list_assets,
@@ -77,6 +78,8 @@ from .tools import (
     recall_memory,
     remember,
     save_text_asset,
+    update_plan,
+    workspace_tools,
 )
 
 __all__ = ["frontline_agent"]
@@ -182,6 +185,11 @@ frontline_agent = Agent[TaskContext](
         ),
         # -- 评审：要不要调由模型自己决定（见 evaluator.py 的口径说明）--
         evaluate_draft_tool,
+        # -- 计划：开局把步骤摊开，每一步绑定一个可核对的结果（2026-12-05）--
+        # 放在这里而不是提示词里：正文里的清单会被压缩吃掉、也没法核对；这两个工具
+        # 把"要做出什么 / 做到了没有"变成 TaskContext 里的数据，交付时能算出完成度。
+        update_plan,
+        finish_step,
         # -- 确定性步骤：普通函数工具，不是 agent --
         save_text_asset,
         # -- 确定性小工具：时间 / 算术 / 资产回读（2026-10-30 补）--

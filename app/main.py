@@ -93,6 +93,11 @@ from .sessions import SessionError, build_session_registry, same_owner
 LLM_API_KEY = config.API_KEY
 LLM_API_BASE = config.API_BASE
 LLM_MODEL = config.MODEL_NAME
+# agent 链路**实际**要用的那一份模型配置：`AGENT_LLM_*` 填了就覆盖，没填就逐项
+# 回落到上面的 `LLM_*`（优先级只在 `src/model_env.py` 实现一次）。
+AGENT_MODEL_NAME = config.AGENT_MODEL_NAME
+AGENT_MODEL_API_KEY = config.AGENT_MODEL_API_KEY
+AGENT_MODEL_API_BASE = config.AGENT_MODEL_API_BASE
 # 与 chatAgent.ipynb / .env 统一使用 DB_URL（原先此处叫 PG_CHECKPOINT_URI，导致 .env 取不到值、静默回退内存）
 DB_URL = config.DB_URL
 # ⚠️ 共享密钥（`SERVE_API_KEY` / `X-API-Key`）已于 2026-10-05 整体删除，
@@ -128,9 +133,15 @@ _TRACING_BACKEND = tracing.init_tracing()
 # ---------------------------------------------------------------------------
 # agent 链路装配（**唯一**的作答路径；实现见 src/agents/）
 # ---------------------------------------------------------------------------
-# **模型用主链路同一份配置**（同一个 base_url / api_key / model 名）。
-# 刻意不引入第二套模型变量：同一个服务里两个模型配置是运维事故的常见来源
-# （改了 A 没改 B，现象是"某类请求的答案风格突然变了"）。
+# **模型默认沿用主链路同一份配置**（同一个 base_url / api_key / model 名）。
+# 要把它接到另一个模型 / 网关上，填 `AGENT_LLM_*`（逐项覆盖，见 `src/model_env.py`）
+# —— 那时 agent 链路的**全部**模型调用一起换：主线 Runner、历史压缩、反思闸门、
+# 长记忆提炼。RAG 旁路（embedding / `CONTEXTUAL_MODEL`）不跟着换。
+#
+# 为什么默认不引入第二套变量：同一个服务里两份"各配各的"模型配置是运维事故的
+# 常见来源（改了 A 没改 B，现象是"某类请求的答案风格突然变了"）。但"agent 单独接
+# 一个模型"是真实需求（agent 的调用量、限流额度、上下文窗口与灌库链路完全不同），
+# 所以做成显式覆盖、而不是让运维去改主链路。
 #
 # ⚠️ 装配失败 = **拒绝启动**，不降级、不兜底。
 # ---------------------------------------------------
@@ -151,24 +162,51 @@ agent 链路不可用（{reason}）⇒ 拒绝启动。
 本服务只有这一条作答路径（官方 openai-agents 的 Agent + Runner），没有备用实现：
 
   · `missing_sdk`  ⇒ 镜像里没装 `openai-agents`（装：`pip install openai-agents`）；
-  · `missing_api_key` ⇒ 没配 `LLM_API_KEY`；
+  · `missing_api_key` ⇒ 没配 `LLM_API_KEY`（也没给 agent 单独配 `AGENT_LLM_API_KEY`）；
   · `build_failed` / 其它 ⇒ 见上面那条 warning 的具体异常。
 
 "能起来但每个请求都答不出来"不是一个可接受的部署状态，所以这里直接退出。
 """
 
 
+def _warn_half_overridden_agent_model():
+    """半覆盖时点名：只换了网关没换模型名、或反过来。
+
+    这是最常见的配错。典型症状：``AGENT_LLM_API_BASE`` 指到公司网关，模型名仍是
+    ``deepseek-chat``，网关不认识这个名字 ⇒ 每次调用 400，而报错在 agent 的多轮
+    重试里被折叠成"答不出来"，运维看到的是一团模糊的失败。所以启动时先把话说破；
+    **只警告、不拒绝启动** —— 有些网关确实认识同名模型，判断权交给配的人。
+    """
+    overrides = config.AGENT_MODEL_OVERRIDES
+    if "base_url" in overrides and "model" not in overrides:
+        logging.warning(
+            "AGENT_LLM_API_BASE 配了、AGENT_LLM_MODEL 没配：agent 会拿主链路的模型名 "
+            "`%s` 去请求新网关。若该网关不认识这个名字，每次调用都会 400（不是网关故障，"
+            "是配置只换了一半）——确认认识就忽略本条。",
+            config.AGENT_MODEL_NAME,
+        )
+    if "model" in overrides and "base_url" not in overrides:
+        logging.info(
+            "AGENT_LLM_MODEL 配了、AGENT_LLM_API_BASE 没配：模型名 `%s` 会发往主链路"
+            "的地址 `%s`，确认那个网关提供这个模型。",
+            config.AGENT_MODEL_NAME, config.AGENT_MODEL_API_BASE_ECHO or "（SDK 默认地址）",
+        )
+
+
 def _assert_agents_ready():
     """装配官方 Model 并**硬校验**就绪；未就绪抛 RuntimeError（进程起不来）。
+
+    用的是**agent 生效值**（`config.AGENT_MODEL_*`），不是主链路那份 —— 两者在
+    没填 `AGENT_LLM_*` 时逐项相同，填了就以 agent 那份为准。
 
     返回 runtime 模块，供启动日志回显用。
     """
     from src.agents import runtime as _agent_runtime
 
     ok = _agent_runtime.configure(
-        model_name=config.MODEL_NAME,
-        api_key=config.API_KEY,
-        base_url=config.API_BASE,
+        model_name=AGENT_MODEL_NAME,
+        api_key=AGENT_MODEL_API_KEY,
+        base_url=AGENT_MODEL_API_BASE,
         timeout=config.AGENT_TIMEOUT_SECONDS,
     )
     if not ok:
@@ -177,19 +215,29 @@ def _assert_agents_ready():
 
 
 _agent_runtime = _assert_agents_ready()
-logging.info(
-    "agent 链路就绪：请求走 src/agents（入口 agent 自己决定叫哪个帮手，"
-    "模型与主链路同配置）"
-)
+if config.AGENT_MODEL_OVERRIDES:
+    # 只回显"覆盖了哪些字段"与生效地址（已去 userinfo）——绝不回显 Key。
+    logging.info(
+        "agent 链路就绪：模型走**自定义配置**（覆盖项=%s，model=%s，base_url=%s）",
+        "/".join(config.AGENT_MODEL_OVERRIDES),
+        AGENT_MODEL_NAME,
+        config.AGENT_MODEL_API_BASE_ECHO or "（SDK 默认地址）",
+    )
+    _warn_half_overridden_agent_model()
+else:
+    logging.info(
+        "agent 链路就绪：请求走 src/agents（入口 agent 自己决定叫哪个帮手，"
+        "模型与主链路同配置）"
+    )
 
 
 from langchain_openai import ChatOpenAI  # noqa: E402
 
 # 这里不再有空 Key 的占位值：`_assert_agents_ready()` 已经保证 Key 非空，
-# 走不到这一行时 `LLM_API_KEY` 必然有值。
+# 走不到这一行时 `AGENT_MODEL_API_KEY` 必然有值。
 _MODEL = ChatOpenAI(
-    model=LLM_MODEL, api_key=LLM_API_KEY,
-    base_url=LLM_API_BASE, timeout=30, max_retries=3,
+    model=AGENT_MODEL_NAME, api_key=AGENT_MODEL_API_KEY,
+    base_url=AGENT_MODEL_API_BASE, timeout=30, max_retries=3,
 )
 
 
@@ -1145,16 +1193,21 @@ def _warn_about_disabled_guards() -> None:
     ------------------------
     三项各自打一条的话，值班的人会以为"Is a warning 一共三条、处理第一条就好"。
     它们的性质是**同一个**："长任务防护没启用"。一条日志列出全部未开的，才好一次性拍板。
+
+    为什么同时播指标（2026-12-05 补）
+    ------------------------------
+    日志只解决"看得见"的一半：得有人在启动那一刻正好在读，而且它不能算比率、不能跨
+    重启保留。同一份判断现在也进 ``agent_guard_unset_total{switch}``（见
+    ``src/agents/guardaudit.py``），告警规则在 ``deploy/alerts.yml``。判断只写一遍 ——
+    日志说"没开"而指标说"都开了"这种读数没有人能解释。
     """
     if not config.IS_PRODUCTION:
         return
-    off: list[str] = []
-    if not _env_flag("AGENT_MULTISTEP_GUARD"):
-        off.append("AGENT_MULTISTEP_GUARD（反思闸门：提醒 / 撤回 / 停止三级全不生效）")
-    if _env_zero("AGENT_RUN_TOKEN_BUDGET"):
-        off.append("AGENT_RUN_TOKEN_BUDGET（一次运行没有 token 上限）")
-    if _env_zero("AGENT_RUN_TIMEOUT_SECONDS"):
-        off.append("AGENT_RUN_TIMEOUT_SECONDS（一次运行没有墙钟上限）")
+    # 判断口径与指标都在 ``src/agents/guardaudit``：日志与看板必须是**同一份**判断，
+    # 两处各写一遍的话，迟早出现"日志说没开、指标说都开了"这种没人能解释的读数。
+    from src.agents import guardaudit
+
+    off = guardaudit.report(production=True)
     if not off:
         return
     logging.warning(
@@ -1165,25 +1218,6 @@ def _warn_about_disabled_guards() -> None:
         "；".join(off),
         config.AGENT_MAX_TURNS,
     )
-
-
-def _env_flag(name: str) -> bool:
-    """环境变量里这个开关是不是开的（缺省视为关）。"""
-    return (os.getenv(name) or "").strip() in ("1", "true", "True", "yes", "on")
-
-
-def _env_zero(name: str) -> bool:
-    """这个数值配置是不是"没配 / 配成 0"（缺省视为 0；解析不出来按"没配"处理）。
-
-    ⚠️ 这两条刻意**不复用** ``src/envutil``：那是 ``src/`` 的工具，而本模块要读的
-    是"运维到底写没写这个键"这个**文本层面**的事实 —— 走 ``env_int`` 会把 0 与
-    "没写"归一成同一个值，而这一条告警要区分的正是这两者之外的第三种情况
-    （写了但是 0，等于没开）。
-    """
-    try:
-        return float((os.getenv(name) or "0").strip() or 0) <= 0
-    except ValueError:
-        return False
 
 
 _warn_about_disabled_guards()
@@ -2387,6 +2421,11 @@ async def _watch_stop(run_id: str, flag, produced, state):
 #: 在途的后台压缩任务。**必须持有引用** —— `asyncio.create_task` 的返回值只被
 #: 事件循环弱引用，不存起来的话任务可能在跑完前被 GC 掉（表现为"压缩时有时无"，
 #: 而日志里什么都没有）。
+#: 计划事件的轮询周期（秒）。为什么是 0.35：比它更密，对"最多晚这么久看到计划"
+#: 没有体感差别，却会让每一路并发流都多一次空转；再稀一点，短任务的计划会一直等到
+#: 收尾才出现，而"开局显示规划"的价值就在开局。工具跑在 SDK 线程池里，只能轮询。
+_PLAN_POLL_SECONDS = 0.35
+
 _HISTORY_COMPACT_TASKS: set = set()
 
 
@@ -2464,9 +2503,38 @@ async def _turn_events(turn, context, out: dict):
     """
     queue: asyncio.Queue = asyncio.Queue()
     sentinel = object()
+    #: 已经发出去的计划内容（按 JSON 串比）。变化的判据是"逐字节不同"，
+    #: 不是 revision —— 同一次 update 会同时改 status 与 result，revision 只加 1，
+    #: 拿它判会漏掉"只改了 result"的那种（那恰恰是"标完成时补结果"这一步）。
+    plan_seen: list[str] = []
 
     async def _push(text: str, call_id: str) -> None:
-        await queue.put((text, call_id))
+        await queue.put(("text", text, call_id))
+
+    async def _push_plan() -> None:
+        """把当前的计划快照塞进流（变了才发）。
+
+        为什么是**轮询**而不是回调：工具跑在 SDK 的线程池里，那个线程碰不到这里的
+        asyncio 队列；唯一安全的做法是在本事件循环里定期读 `context.plan`。代价是
+        "最多晚一个周期"，换来的是"不需要给 plan 模块加任何并发原语"。
+        """
+        current = getattr(context, "plan", None)
+        if current is None:
+            return
+        try:
+            payload = current.as_dict()
+            stamp = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        except Exception:  # noqa: BLE001 - 计划发不出去不该打断这一轮
+            return
+        if plan_seen and plan_seen[0] == stamp:
+            return
+        plan_seen[:] = [stamp]
+        await queue.put(("plan", payload, ""))
+
+    async def _watch_plan() -> None:
+        while True:
+            await asyncio.sleep(_PLAN_POLL_SECONDS)
+            await _push_plan()
 
     async def _drive() -> None:
         # trace 属性挂在**真正跑运行的那个任务里**，不是外面：`propagate_attributes`
@@ -2501,9 +2569,14 @@ async def _turn_events(turn, context, out: dict):
             except Exception as e:  # noqa: BLE001  统一交给调用方
                 out["error"] = e
             finally:
+                # 最后一帧：一轮跑得比轮询周期还快时（短任务很常见），只靠轮询
+                # 会一个 plan 事件都不发 —— 客户端就永远看不到计划。
+                with contextlib.suppress(Exception):
+                    await _push_plan()
                 queue.put_nowait(sentinel)
 
     task = asyncio.create_task(_drive())
+    plan_task = asyncio.create_task(_watch_plan())
     try:
         while True:
             item = await queue.get()
@@ -2515,6 +2588,8 @@ async def _turn_events(turn, context, out: dict):
         # 后台继续跑到底 —— 那正是"断了还在计费"的成因。
         if not task.done():
             task.cancel()
+        if not plan_task.done():
+            plan_task.cancel()
         # ⚠️ 必须连 `BaseException` 一起吃掉，不能只 suppress Exception。
         # `task.cancel()` 之后 `await task` 抛的 `CancelledError` 是**我们自己刚
         # 发出去的那次取消的回执**，不是"调用方被取消"。它一旦冒出去，就会从
@@ -2642,6 +2717,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
 
     事件类型：
       token            —— 逐段生成的正文
+      plan             —— 计划步骤变化（整份计划；本轮没用过 `update_plan` 就不会有）
       citations        —— **可回溯的引用**（来源/页码/章节/保真原文节选/表格网格/图片路径）
       need_review      —— 需人工审核（附草稿、评分、意见）；同时入队 + 发通知
       budget_exceeded  —— 单请求 token 预算耗尽，生成被提前终止
@@ -2753,7 +2829,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             if stop is not None and stop.is_set():
                 break
             try:
-                text, call_id = await deadline.run(anext)
+                kind, payload, call_id = await deadline.run(anext)
             except StopAsyncIteration:
                 break
             except TimeoutError:
@@ -2761,6 +2837,13 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                 # 同样是 IO（写待审队列、结算配额），继续等下去等于没有时限。
                 yield _record(_timeout_event(req_kind, deadline, produced))
                 return
+            if kind == "plan":
+                # 计划事件**不属于正文**：不记 TTFT、不占 token 预算、不进 `produced`。
+                # 它只是让客户端把"要做哪几步、做到哪了"画出来 —— 把它混进正文流，
+                # 用户会看到计划被当成答复的一部分（而且首字节时间会凭空变早）。
+                yield _record(_sse_json("plan", payload))
+                continue
+            text = payload
             # 到达时刻在**任何处理之前**取：后面还要判预算、拼事件，那些开销
             # 会随实现变化，而 TTFT / TPOT 量的都该是"用户等了多久"。
             arrived = time.perf_counter()
@@ -4724,8 +4807,15 @@ def health_compat():
 
 
 @app.get("/health/live")
-def health_live():
-    """存活探针：只反映本进程，不查任何外部依赖（失败才应重启容器）。"""
+async def health_live():
+    """存活探针：只反映本进程，不查任何外部依赖（失败才应重启容器）。
+
+    刻意写成 ``async def``：它只返回一个常量字典，没有任何阻塞 IO。
+    写成同步函数会让每个探针请求都跳一次 anyio 线程池（GIL 下并发不涨、
+    单请求多约 2 ms），而 liveness 探针是**最该便宜**的端点 ——
+    实测（`deploy/AGENT_PERF.md` §七）：同机压测 c=1 时 302 → 405 req/s、
+    P50 3.18 → 2.52 ms。``/health/ready`` 则必须保持同步 —— 它真的要查库与向量后端。
+    """
     return health.liveness()
 
 

@@ -156,10 +156,14 @@ def test_frontline_topology_is_exactly_what_the_design_claims():
     # 回答不了"上次那个路径具体是什么"）。它与 ``remember`` 同属记忆族，只读。
     # 这份清单刻意保持"精确相等"而不是"包含"：多挂一个工具也要有人看一眼，
     # 因为工具是模型可以忘掉的选项，每多一个都在稀释它的注意力。
+    # 2026-12-05 加了 ``update_plan`` / ``finish_step``：开局显式规划 + 每步绑定
+    # 一个可核对的结果（防假完成、防跑偏）。它们是"记账"，不是新能力，但确实多了
+    # 两个模型可以忘掉的选项 —— 所以照样在这里露一次面。
     assert names == {"research", "build_slide_deck", "make_illustration",
                      "review_draft", "save_text_asset", "deliver",
                      "get_current_time", "calculate", "list_assets", "read_asset",
-                     "remember", "forget", "recall_memory"}
+                     "remember", "forget", "recall_memory",
+                     "update_plan", "finish_step"}
     assert frontline_agent.output_type is None
     assert [h.name for h in frontline_agent.handoffs or []] == ["literary_writer"]
 

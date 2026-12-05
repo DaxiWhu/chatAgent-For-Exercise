@@ -91,11 +91,11 @@ to the model"）。所以"提醒模型"只能表现为"在下一次模型调用�
 
 旁路模型
 --------
-配置**复用** ``compaction.py`` 那一套（同 ``LLM_MODEL`` / ``LLM_API_KEY`` /
-``LLM_API_BASE``，读的是 ``compaction._model_config()``），但**自己建 client**：
-超时必须独立（``AGENT_REFLECT_TIMEOUT``），而 client 的超时是构造期参数 ⇒ 没法
-和摘要共用同一个实例。走旁路 ⇒ **不计入 ``AGENT_MAX_TURNS``、也不进 SDK tracing**
-⇒ 超时必须自己设（见 ``_reflect_sync``）。
+配置**复用** ``compaction.py`` 那一套（``compaction._model_config()`` ⇒ 实际是
+``src/model_env.py`` 的优先级：``AGENT_LLM_*`` 逐项覆盖 ``LLM_*``），但**自己建
+client**：超时必须独立（``AGENT_REFLECT_TIMEOUT``），而 client 的超时是构造期参数 ⇒
+没法和摘要共用同一个实例。走旁路 ⇒ **不计入 ``AGENT_MAX_TURNS``、也不进 SDK
+tracing** ⇒ 超时必须自己设（见 ``_reflect_sync``）。
 
 ⚠️ 但**成本必须计**（2026-10-21 补）：旁路不等于免费。这一次调用的 usage 通过
 ``budget.note_bypass`` 记进 ``AgentStats.bypass_tokens``，于是它既进
@@ -733,6 +733,40 @@ def _delivery_line(context: Any) -> str:
     return f"即将交付给用户的正文（判断是否符合目标时以它为准）：{text}"
 
 
+def _plan_line(context: Any) -> str:
+    """把「它自己写的计划 + 完成到哪」给反思模型（没有计划就是空串）。
+
+    为什么要给：这是**唯一一份模型自己声明过的进度**。只看动作流水，判不出
+    "它宣布的三步里有两步根本没做" —— 那些步骤在流水里压根没有对应动作，
+    看不见的东西没法当成证据。
+    """
+    current = getattr(context, "plan", None)
+    if current is None:
+        return ""
+    try:
+        counts = current.counts()
+        rendered = current.render()
+        unfinished = current.unfinished()
+        total = len(current.steps)
+    except Exception:  # noqa: BLE001 - 证据拼不出来不该打断检查
+        return ""
+    if not total:
+        return ""
+    text = (
+        f"它给这次任务写的计划（已完成 {counts['done']}/{total} 步，"
+        f"卡住 {counts['blocked']} 步）：\n{rendered}"
+    )
+    if len(text) > _MAX_PLAN_CHARS:
+        text = text[:_MAX_PLAN_CHARS] + "…（已截断）"
+    if unfinished:
+        text += (
+            f"\n⚠️ 还有 {len(unfinished)} 步没有收尾（"
+            + "；".join(f"{s.id}. {s.title}" for s in unfinished[:3])
+            + "）：正文若声称这些已经做完，那就是**假完成**。"
+        )
+    return text
+
+
 def evidence_of(context: Any, *, trigger: str = "") -> str:
     """交给反思模型的**证据**（结构化、只给有迹象的那几条）。
 
@@ -792,6 +826,11 @@ def evidence_of(context: Any, *, trigger: str = "") -> str:
         delivery = _delivery_line(context)
         if delivery:
             lines.append(delivery)
+    # 计划完成度：两个检查点（early / delivery）都给 —— 开局检查要判"它给自己
+    # 定的路线对不对"，交付检查要判"它说自己做完了是不是真的"。
+    plan_line = _plan_line(context)
+    if plan_line:
+        lines.append(plan_line)
     oscillate = counts.get("oscillate", 0)
     tally = (
         f"工具调用共 {counts['tools']} 次（其中重量级 {counts['heavy']} 次），"
@@ -817,6 +856,10 @@ def evidence_of(context: Any, *, trigger: str = "") -> str:
         )
     return "\n".join(lines)
 
+
+_MAX_PLAN_CHARS = 900
+"""计划证据的字数上限。12 步 × 每步 60 字左右 ⇒ 一份完整计划也收在这个量级里；
+超过就说明步骤写得过细，截断后仍能看出"哪几步没做"。"""
 
 _MAX_EVIDENCE = 20
 """证据条数上限 —— 反思的输入也要有界（它与主线共用同一个网关配额）。"""

@@ -50,6 +50,10 @@ MAX_UNFINISHED = 5
 MAX_DONE = 5
 """已完成清单最多列几条（理由同上）。"""
 
+MAX_PLAN_UNFINISHED = 3
+"""计划里未完成步骤最多列几条。3 条足够让用户看出"缺的是哪一块"；全列出来
+会把兜底文案变成一份计划书。"""
+
 DELIVERED = "delivered"
 PARTIAL = "partial"
 MANUAL = "manual"
@@ -153,7 +157,15 @@ def decide(context: Any, *, exit_reason: str, answer: str) -> FallbackVerdict:
     kinds = _kinds_of(state)
     stopped = getattr(state, "stopped", None)
     produced = bool((answer or "").strip())
-    unfinished = _unfinished(steps)
+    # 两份清单合并：计划里"没做完的步骤"排在前面 —— 那是模型自己声明的路线，
+    # 用户最想知道的正是"你说的那五步里哪几步没有"，而不是"某次检索失败了"。
+    # 两份清单**共用一个额度**：计划里没收尾的排前面（它们说明"目标本身没走完"），
+    # 剩下的额度给失败的动作。额度在"数条目"这一步就切，不能等拼完再截断 —— 后者会
+    # 把 `…还有 N 项` 那一行本身也当成一条，把 N 算成错的。
+    plan_items = _plan_unfinished(context)
+    unfinished = plan_items + _unfinished(
+        steps, max(0, MAX_UNFINISHED - len(plan_items))
+    )
     accomplished = _accomplished(steps)
 
     def _v(outcome: str, reason: str, category: str) -> FallbackVerdict:
@@ -314,8 +326,32 @@ def _kinds_of(state: Any) -> dict[str, int]:
     return kinds if isinstance(kinds, dict) else {}
 
 
-def _unfinished(steps: list[Any]) -> list[str]:
+def _plan_unfinished(context: Any) -> list[str]:
+    """计划里没做完的步骤，渲染成给人看的一行行（最多 ``MAX_PLAN_UNFINISHED`` 条）。
+
+    为什么要单独一份：``steps`` 里的失败是"动作没做成"，而计划里的 ``pending`` 是
+    "这一步**压根还没开始**" —— 后者在动作流水里没有任何痕迹，只看流水永远发现不了。
+    """
+    current = getattr(context, "plan", None)
+    unfinished = getattr(current, "unfinished", None)
+    if not callable(unfinished):
+        return []
+    try:
+        items = list(unfinished())[:MAX_PLAN_UNFINISHED]
+    except Exception:  # noqa: BLE001 - 清单拼不出来就不列，不能把兜底打挂
+        return []
+    return [
+        f"计划第 {getattr(item, 'id', '')} 步 {getattr(item, 'title', '')}"
+        f"（{getattr(item, 'status', '')}）"
+        for item in items
+    ]
+
+
+def _unfinished(steps: list[Any], limit: int = MAX_UNFINISHED) -> list[str]:
     """步骤清单里"没做成"的那些，渲染成给人看的一行行文本（**有上限**）。
+
+    ``limit`` 由调用方给：计划里还有没收尾的步骤时，额度要一起分（两份清单进的是
+    同一段文案、同一个审核队列，各算各的上限等于总数翻倍）。
 
     口径 = ``status != "ok"``：清单里只有 ``ok`` 与 ``failed`` 两种取值（见 ``steps`` 模块），
     但这里用"不等于 ok"而不是"等于 failed" —— 将来多出一种状态时，默认进清单（
@@ -325,7 +361,7 @@ def _unfinished(steps: list[Any]) -> list[str]:
     lines = [
         f"第 {getattr(step, 'seq', 0)} 步 {getattr(step, 'tool', '')}"
         f"（{getattr(step, 'status', '')}）"
-        for step in broken[:MAX_UNFINISHED]
+        for step in broken[:limit]
     ]
     rest = len(broken) - len(lines)
     if rest > 0:

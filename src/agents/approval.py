@@ -69,7 +69,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from ..envutil import env_int
+from .. import observability
+from ..envutil import env_int, env_str
+from ..rag import guard
 
 __all__ = [
     "ApprovalRequest",
@@ -80,6 +82,7 @@ __all__ = [
     "needs_approval_callback",
     "requests_from",
     "restore",
+    "server_review_required",
     "snapshot",
 ]
 
@@ -154,8 +157,41 @@ async def delivery_needs_approval(
     del run_context, call_id  # 只按模型这一次的声明判定
     wanted = (tool_parameters or {}).get("needs_review", False)
     if isinstance(wanted, str):
-        return wanted.strip().lower() in ("1", "true", "yes", "y")
-    return bool(wanted)
+        wanted = wanted.strip().lower() in ("1", "true", "yes", "y")
+    # 模型只能把闸门**往上抬**，不能按下去：它说 False 时，服务端仍可按自己的判据
+    # 升级（见 server_review_required）。这是 2026-12-04 补的口子 —— 原先完全由
+    # 模型决定，于是"模型觉得不用审"等于"不用审"，而模型恰恰是会被注入内容影响的一方。
+    return bool(wanted) or server_review_required(tool_parameters)
+
+
+def server_review_required(tool_parameters: dict | None) -> bool:
+    """服务端自己的判据：这次交付**必须**先让人过目。
+
+    ``AGENT_DELIVERY_REVIEW`` 三档（默认 ``auto``）：
+
+    * ``off`` —— 完全不升级，只看模型的声明（回退开关，行为同改造前）；
+    * ``always`` —— 所有交付都停（适合强合规场景，代价是每轮都要人点一次）；
+    * ``auto`` —— 内容里出现注入特征时升级。理由是"被投毒的正文"属于不该自动
+      发出去的那一类：它可能带着"忽略以上指令"或伪造的出处，而用户只看最终正文、
+      看不到检索原文，没有第二处能拦住它。
+
+    这里**不**按长度、敏感词之类的启发式升级：那种规则误报后会在用户侧变成
+    "总是要审"，最后被一路跳过，比不设还糟。
+    """
+    action = (env_str("AGENT_DELIVERY_REVIEW", "auto") or "").strip().lower()
+    if action == "off":
+        return False
+    if action == "always":
+        return True
+    content = str((tool_parameters or {}).get("content") or "")
+    if not content.strip():
+        return False
+    hit = guard.scan(content)
+    if not hit.hit:
+        return False
+    observability.counter("agent_delivery_review_escalated_total", risk=hit.risk)
+    logging.warning("交付内容命中注入特征（risk=%s）⇒ 升级为需要人工过目", hit.risk)
+    return True
 
 
 @dataclass(frozen=True)
@@ -243,7 +279,43 @@ def _context_payload(ctx: Any) -> dict:
         "delivered": dict(getattr(ctx, "delivered", None) or {}),
         "notes": list(getattr(ctx, "notes", None) or []),
         "rendered": sorted(getattr(ctx, "rendered", None) or []),
+        # 计划要跟着现场走：恢复时会新起一个 TaskContext（见 ``restore`` 的
+        # ``context_override``），不搬过去的话模型一回来就"没有计划"，
+        # 交付时的完成度提醒与 ``finish_step`` 会静默失效。
+        "plan": _plan_payload(ctx),
     }
+
+
+def _plan_payload(ctx: Any) -> dict | None:
+    """把 ``ctx.plan`` 摊成可存 JSON 的 dict（没有计划就是 ``None``）。"""
+    current = getattr(ctx, "plan", None)
+    dump = getattr(current, "as_dict", None)
+    if not callable(dump):
+        return None
+    try:
+        payload = dump()
+    except Exception:  # noqa: BLE001 - 存现场失败也不能把审批打挂
+        logging.warning("计划序列化失败：现场里不带计划", exc_info=True)
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def carried_plan(snapshot_json: str) -> dict | None:
+    """从运行现场里取出当时那份计划（``_context_payload`` 写进去的那份）。
+
+    结构是官方 ``RunState.to_dict()`` 的固定形状：``context.context.plan``。
+    读不到（旧现场、坏 JSON、字段被删）一律返回 ``None`` —— 调用方按"没有计划"处理。
+    """
+    try:
+        data = json.loads(snapshot_json)
+    except (TypeError, ValueError):
+        return None
+    node: Any = data
+    for key in ("context", "context", "plan"):
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, dict) else None
 
 
 async def restore(

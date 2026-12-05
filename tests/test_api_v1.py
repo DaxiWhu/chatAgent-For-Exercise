@@ -496,3 +496,32 @@ def test_budget_exceeded_payload_is_json_on_the_wire(monkeypatch):
     assert parsed["limit"] == 1
     assert isinstance(parsed["used"], int)
 
+
+
+def test_second_review_after_resume_is_a_409(monkeypatch):
+    """现场只能用一次：恢复成功后必须删掉，否则用户点两次同意就执行两遍。
+
+    官方 ``RunState`` 快照是**数据**、不是一次性令牌 —— 同一份 JSON 能恢复两次，
+    两次都会真的再跑一遍（证据在 ``tests/test_agent_approval_resume.py`` 的
+    ``test_the_snapshot_can_be_resumed_twice_so_the_service_must_drop_it``）。
+    所以"同一个待批项只办一次"完全靠端点里这一句 ``run_store.drop``；把它删掉
+    不会报错、不会有日志，只会让"同意"变成可重放的动作。
+    """
+    from app.quota import QuotaManager
+    from app.review_queue import ReviewQueue
+    from app.runs import RunStore
+
+    store = RunStore(dsn="")
+    assert store.save("once-1", snapshot='{"x": 1}', draft="稿子", reason="needs_review")
+    monkeypatch.setattr(M, "run_store", store)
+    monkeypatch.setattr(M, "_REVIEW_QUEUE", ReviewQueue(dsn=""))
+    monkeypatch.setattr(M, "run_turn", _fake_turn())
+    monkeypatch.setattr(M, "_LIMITER", RateLimiter(per_minute=1000))
+    monkeypatch.setattr(M, "_QUOTA", QuotaManager(daily_limit=10 ** 6, request_limit=500))
+
+    first = client.post("/v1/review", json={"thread_id": "once-1", "action": "accept"})
+    assert first.status_code == 200
+    assert store.load("once-1") is None, "恢复之后现场没删 ⇒ 同一次审批能被办两遍"
+
+    second = client.post("/v1/review", json={"thread_id": "once-1", "action": "accept"})
+    assert second.status_code == 409

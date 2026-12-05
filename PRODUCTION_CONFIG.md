@@ -35,7 +35,7 @@
 | `REQUEST_TIMEOUT_SECONDS` | ✅ `180` | 单请求**总时限**已装。注意 `_MODEL` 上的 `timeout=30` 只管**单次调用**，而一次请求可以跑多轮（自评审不通过会再来一轮）⇒ 没有它总时长无上界，而且 **`GRACEFUL_SHUTDOWN_TIMEOUT` 的排空上界会形同虚设**（它等的是在途请求，而在途请求自己不会结束）。超时会下发结构化 `timeout` 事件后收流，**已产出的正文照常交付**。<br>⚠️ 它同时是**发布时能放完多久请求**的准数：排空上界默认 = 本值 + 10s（见下一行），容器宽限期必须大于排空上界 | `120`（保守可给 `180`） |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | 未设（默认 = `REQUEST_TIMEOUT_SECONDS + 10`） | uvicorn 等在途请求的**排空上界**。默认值**跟随请求总时限**，不再写死 30s —— 写死 30 时，一次发布会把所有跑过 30 秒的请求取消，而它们本来还被允许再跑 150 秒。那 10s 不是"再跑一会儿"，是**收尾动作**（下发 timeout 事件、结算配额、写待审队列、关上游）。<br>⚠️ 三值联动：**请求总时限 ≤ 排空上界 < 容器宽限期**（当前 `180 ≤ 190 < 210`，宽限期在 `deploy/app/docker-compose.yml`）。显式把它配得比总时限小**会照用但打一条警告**（启动日志搜「断在半句」）。<br>⚠️ 总时限为 `0`（不限）时默认退回 30s —— 那种配置下没有任何取值是对的，排空上界只是"早死晚死" | 不设（跟随总时限）；确实要设就设成 ≥ 总时限 + 10，并同步调大容器宽限期 |
 | `TRUST_PROXY_HEADERS` | ✅ `0` | 直连场景下 `0` 是**正确**的。但**一旦部署到 Nginx/网关后面**必须改 `1`：否则限流按**代理 IP** 统计，全体用户共用一个计数桶 ⇒ 要么集体误伤、要么被单人吃满。compose 里已为两个 app 服务注入 `TRUST_PROXY_HEADERS: "1"`（它们确实在 nginx 后面）。<br>⚠️ **设 `1` 只是必要条件**：代理还必须用**覆盖式**写入 `X-Forwarded-For`（`$remote_addr`）。若代理用 nginx 的 `$proxy_add_x_forwarded_for`（**追加式**，客户端那段留在最左），应用取到的第一段仍是**客户端伪造的值**，限流照样被绕过（2026-10-04 修，守卫见 `tests/test_deploy_topology.py`） | 反代后设 `1`；直连保持 `0` |
-| `ALERT_SINK_WECOM_WEBHOOK` 等三个通道 | ⚠️ **全部为空**（当前**最紧的一个待办**） | 告警转发的出口。**不填 ⇒ `alert-sink` 只把事件记进日志**（这是刻意设计：没配通道不阻塞、不报错），于是 Prometheus 里的 FIRING 永远变不成一条发到人手里的消息。**6 组 67 条**规则 + 六级路由全都写好了，差的只有这一步。<br>⚠️ **两个坑**：① 填完必须用 `docker compose --env-file .env -f deploy/app/docker-compose.yml config \| grep -i webhook` 自证值真的传进去了（**漏 `--env-file` 时它静默不生效**，见本文档开头的说明）；② `alert_sink.py --selftest` 只能证明网关进程活着，**必须再真触发一次告警**（停 `app-canary` 让 `ChatAgentDown` 响）才算闭环 | 填企业微信/飞书机器人 URL；自建网关填 `ALERT_SINK_GENERIC_WEBHOOK` |
+| `ALERT_SINK_WECOM_WEBHOOK` 等三个通道 | ⚠️ **全部为空**（当前**最紧的一个待办**） | 告警转发的出口。**不填 ⇒ `alert-sink` 只把事件记进日志**（这是刻意设计：没配通道不阻塞、不报错），于是 Prometheus 里的 FIRING 永远变不成一条发到人手里的消息。**6 组 68 条**规则 + 六级路由全都写好了，差的只有这一步。<br>⚠️ **两个坑**：① 填完必须用 `docker compose --env-file .env -f deploy/app/docker-compose.yml config \| grep -i webhook` 自证值真的传进去了（**漏 `--env-file` 时它静默不生效**，见本文档开头的说明）；② `alert_sink.py --selftest` 只能证明网关进程活着，**必须再真触发一次告警**（停 `app-canary` 让 `ChatAgentDown` 响）才算闭环 | 填企业微信/飞书机器人 URL；自建网关填 `ALERT_SINK_GENERIC_WEBHOOK` |
 | `ALERT_SINK_SHARED_SECRET` | ⚠️ 为空 —— **刻意保持为空，别单独填它** | 网关的来源校验：非空时要求每个 POST 带 `X-Alert-Sink-Secret` 头且匹配，否则回 **403**。⚠️ **陷阱就在这里**：`alertmanager.yml` 的四个 receiver **没有** `http_config`，**根本不会送这个头** ⇒ 你填了这个变量，等于**把全部告警打成 403**（Alertmanager 重试几次后放弃，表现成"配置全对但没人收到"，网关日志里只有一行 403）。要用它必须**两处一起改**：给四个 receiver 补 `http_config: http_headers: X-Alert-Sink-Secret: [...]` —— 而 Alertmanager **不支持 `${VAR}` 插值**，密钥只能写进配置文件，又回到"凭据进版本库"（这正是本网关要避免的事）。<br>**当前实际暴露面本就有限**：宿主机端口是回环绑定（`127.0.0.1:8081:8080`），仅剩"同 compose 网络内其它容器可伪造告警"，那更适合用部署侧网络隔离解决 | **留空**。确实要开 ⇒ 两处一起改，并接受密钥进配置文件 |
 | `REDIS_PASSWORD` / `POSTGRES_PASSWORD` / `GRAFANA_PASSWORD` | ✅ `REDIS_PASSWORD` 已生成；另两个走 compose 默认值 | 编排层口令（由 compose 从 `.env` 插值，`app` 不读）。**`POSTGRES_PASSWORD` 仍是默认 `123456`** —— 上生产前必须换，且注意它**只在数据卷首次初始化时生效**（详见 `deploy/SECRETS.md` §4.3）。密钥管理的整体方案见 `deploy/SECRETS.md` | 见 `deploy/SECRETS.md` |
 
@@ -133,7 +133,7 @@ pip install langfuse openinference-instrumentation-openai-agents
 OpenAI 后台上报会被一并顶掉 —— 这也是为什么配了 Langfuse 时**不能**再关 tracing
 （关了连 span 都不产生，插桩收不到东西）。
 
-**告警要真正接上**：`deploy/monitoring/alerts.yml` 里有 **6 组 67 条**规则
+**告警要真正接上**：`deploy/monitoring/alerts.yml` 里有 **6 组 68 条**规则
 （可用性 / SLO / 成本 / 安全 / **平台自身** / **agent 能力链路**）。其中两条是
 "任何一次即 critical"：`TenantMismatchDetected`（有人在冒充租户）、
 `SessionOwnershipViolation`（有人在猜 `thread_id` 串读会话）—— 这两条一旦触发
@@ -248,11 +248,13 @@ PromQL 是全串匹配，写成 `le="1"` 不会报错，只会让该规则**永�
 > `tests/test_startup_guard.py::test_agents_enabled_knob_is_gone`）。它的语义是
 > "关掉 agent、回落另一条链路"，而回落目标已经随图一起删掉 —— 留一个只能取 true
 > 的开关，会让人以为可以关；更糟的是关掉之后进程照常启动、却答不出任何东西。
-> 让 agent 链路"不工作"的唯一办法是不配 `LLM_API_KEY` / 不装 `openai-agents`，
-> 而那会让进程**拒绝启动**（`app.main._assert_agents_ready`）。
+> 让 agent 链路"不工作"的唯一办法是不配 `LLM_API_KEY`（也没给 agent 单独配
+> `AGENT_LLM_API_KEY`）/ 不装 `openai-agents`，而那会让进程**拒绝启动**
+> （`app.main._assert_agents_ready`）。
 
 | 变量 | 当前 | 说明 |
 |---|---|---|
+| `AGENT_LLM_MODEL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_API_BASE` | 未设置（逐项沿用 `LLM_*`） | **agent 链路的自定义模型**（2026-11-17 新增，`src/model_env.py`）。默认逐项回落到主链路的 `LLM_MODEL` / `LLM_API_KEY` / `LLM_API_BASE` ⇒ 三项都不填时行为**与今天逐字节相同**；填了哪项就只覆盖哪项（"同一网关、另一个 Key"是正常操作）。作用范围 = agent 运行期间**所有**模型调用：主循环、结构化产出、叫来的专家、反思、历史压缩、记忆摘要 —— 这些点各自建 client，所以优先级只在 `src/model_env.py` 实现一次，别在调用点复制一份。⚠️ **不跟着换**：embedding（`EMBEDDING_*`）与 `CONTEXTUAL_MODEL`（RAG 旁路）—— 换了 agent 网关仍用原来的向量库，这是刻意的。⚠️ **半覆盖不拒绝启动**：只换 base 不换 model ⇒ 模型名发往新网关，通常是 400；只换 model 不换 base ⇒ 模型名发往主链路地址，通常是 400/404 —— 启动日志会点名"只换了一半"（`app.main._warn_half_overridden_agent_model`）。⚠️ 只配 Key 就够让 agent 跑起来：`missing_api_key` 的判断已改成"`AGENT_LLM_API_KEY` 与 `LLM_API_KEY` 都没有" |
 | `AGENT_MAX_ATTEMPTS` | `3` | ⚠️ **当前无代码读取（死配置）**。它原本是"评审回灌的轮数上限"；2026-10-02 评审改成模型可选的 `as_tool` 之后就没有回灌循环了，2026-10-19 删评分闸后连"按评审结论重跑"这条路也不存在 —— 现在只有 `app/config.py` 把它读进来回显，`src/agents` 一处都不读。留着是为了不破坏既有 `.env` 与启动自检，**不要按它去调行为** |
 | `AGENT_MAX_TURNS` | `12` | 单次 `Runner.run` 内允许的 **LLM 调用次数**（官方语义，**不是对话轮次**）。设成对话轮次的量级（比如 3）会让正常的"查两次资料"直接抛 `MaxTurnsExceeded` |
 | `AGENT_TIMEOUT_SECONDS` | `30` | 单次模型调用的超时（OpenAI 客户端级） |
@@ -267,6 +269,9 @@ PromQL 是全串匹配，写成 `le="1"` 不会报错，只会让该规则**永�
 | `AGENT_KB_TOP_K` | `3` | agent 链路单轮检索返回的片段数上限（与检索层默认的 `retrieval.TOP_K`（3）同量级：链路可以多查几轮，单轮不必更大） |
 | `AGENT_MAX_ANSWER_CHARS` | `8000` | 交付物字符上限，即出口护栏 `length_guardrail` 的阈值。纯确定性、零模型调用 |
 | `AGENT_ASSET_DIR` | `var/agent_assets` | PPT 大纲 / 插图资产的落盘目录。⚠️ 容器里应挂成卷，否则重启即丢（客户端拿到过的路径会失效） |
+| `AGENT_ASSET_MAX_BYTES` | `8000000` | **单个资产文件**的大小上限（字节，`0` = 不限，2026-12-04 新增）。落盘现在走 `src/agents/workspace.py`：原子写（同目录临时文件 + `os.replace`）、覆盖前留备份、单文件超限**在写入前**拒绝。没有它时"一次把整本手册塞进 content"会安静地写出一个几十 MB 的文件，而返回值仍然是"已保存" |
+| `AGENT_WORKSPACE_DIR` | 空（关） | **项目空间的根目录**（2026-12-04 新增）。空 = `read_file` / `write_file` 两个工具**完全不挂给模型**；只有配了它，模型才可能改文件。配了之后所有路径都按相对它解析：绝对路径、`..`、解析后越界的符号链接/junction、`.env` / 私钥 / 证书 / `.git` / 云凭据目录一律拒绝；覆盖已有文件必须先用 `read_file` 读、且读完之后文件没被改过（先读后写，不是"提醒"而是硬校验）；写是原子的、覆盖前留一份到 `<根>/.backup/`。⚠️ 它同时是**写作用域的唯一边界**：配成盘符根或家目录等于把整机交给模型，只能指向一个专门的项目目录 |
+| `AGENT_WORKSPACE_MAX_BYTES` | `1000000` | 项目空间的**累计写入上限**（字节，`0` = 不限，2026-12-04 新增）。在写入前按"已有总量 + 本次"预扣，超了直接拒绝而不是写完再报错；用于兜住"模型一直往工作区灌内容把盘写满" |
 | `AGENT_TOOL_STEPS` | ✅ `1`（**默认开**） | **工具步骤记录**（2026-10-09 新增，2026-10-19 补两点）。记下每次运行里每一步调了哪个工具、参数指纹、成没成、花了多久 ⇒ 播 `agent_tool_result_total{tool,status,reason}`（工具正确率，**失败分两档**：`bad_args` = 模型给错参数 ⇒ 改描述/参数结构；`error` = 工具跑起来之后失败 ⇒ 查实现或依赖）、`agent_tool_duration_seconds{tool}`（哪个工具慢）、**同一动作做第二次起**的 `agent_action_repeats_total{tool}`（**"原地打转"的唯一判据** —— 打转时总工具次数不高、重量级动作也不多，只有"同一动作反复做"能把它暴露出来），以及 `agent_tool_exposed_total{tool}`（**每次 agent 开始运行时，给它挂的每个工具各记一次**）。最后这条补的是一个看板盲区：结果计数只在**被调用时**产生时间序列，所以"挂了但从没被选过"与"根本没挂这个工具"在 `/metrics` 上同样是空白 —— 有了曝光，"零选中"才是可查的数（曝光涨、结果没有）。⚠️ **默认开是"新能力默认关"这条惯例的例外**，且是有意的：它是**纯观察** —— 回给模型的错误文本仍由官方实现产出、指标走旁路、记录失败只降级为日志 ⇒ "关掉时与今天一致"天然满足；而默认关掉等于这些数**永远没有数据**，那正是它要补的缺口。曝光与失败分档都**跟随本开关**，没有独立开关 |
 | `AGENT_MULTISTEP_GUARD` | `0`（关） | **多步防护总开关**（2026-10-09 新增，第三阶段）。打开后：一次运行内部计数够了就起一个后台任务去问**旁路模型**"是不是打转 / 卡住 / 跑偏"，结论在下一次模型调用**之前**追加一条 `system` 消息。⚠️ **默认关，这次的理由与 `AGENT_TOOL_STEPS` 相反且是本质的**：那个只记录，这个**真会改变模型看到的输入**（同一类问题到第 3 次会**删掉**出问题那一步及其之后的内容）⇒ 打开后出问题的退回代价不再是零。⚠️ **2026-10-10 起还多一件事**：确定"没救"时（该退却退不了，或撤了也没用）它会**中断本次运行**（第 3 级）—— 但**停止 ≠ 不交东西**：那次运行已产出的内容照交并标明"部分结果"，确实没产出才是 `failed`；被护栏拦下的内容连草稿一起转人工。⚠️ 2026-10-21 起证据里带**本轮原始目标**（人工打回轮是意见），提醒/撤回文案会回读它一次 —— 之前没有目标，`off_track` 只能靠工具名猜。⚠️ 反思走旁路 ⇒ **不计入 `AGENT_MAX_TURNS`、也不进 SDK tracing** ⇒ 超时由 `AGENT_REFLECT_TIMEOUT` **单独保证**。⚠️ **2026-10-22 起按"时间点"另有两个无条件检查点**（第 2 个动作之后、交付那一刻）：交付那次会把**即将交付的正文**一起给反思模型看（不给就只能靠步骤清单猜产出）；判出**偏离**或执行**撤回**时，会**作废本轮已登记的那份交付**并要求模型重交（播 `agent_delivery_discarded_total{reason}`）—— 不作废的话 `runner` 照旧用被否掉的旧稿答复用户，这次检查就白做了，而且指标上它是"成功"的。⚠️ 作废与"提醒一定注入"同生共死：额度拿不到时那条提醒不会发出去，那时清掉交付 = 用户什么都收不到、模型也不知道，比不作废更糟。⚠️ 没配 `LLM_API_KEY`（或网关不可用）时它整体降级成"什么都不做"，行为与关闭一致 |
 | `AGENT_REFLECT_AFTER_TOOLS` | `8` | 工具调用次数阈值。**阈值同时承担两个含义 —— "什么时候开始看"与"多久再看一眼"**：配 8 ⇒ 在第 8、16、24 次各触发一次。⚠️ 写成"过了阈值就每次都发起"的后果不是"慢"：每次反思 = **一次真实模型调用**，长任务里它会比主线还贵；写成"每个原因只触发一次"的后果是第四阶段的"没纠正就升级"失去依据（没有第二次反思就判不出"同类问题又出现了"） |
@@ -277,10 +282,64 @@ PromQL 是全串匹配，写成 `le="1"` 不会报错，只会让该规则**永�
 | `AGENT_REFLECT_MAX_LEVEL1` | `2` | 第 1 级（注入反馈）上限：一次运行里最多注入几次结论。⚠️ 第 3 步时它**同时是**发起上限，第 4 步把发起上限拆成 `AGENT_REFLECT_MAX_FIRES` —— 用注入上限去卡发起次数会让第 2 级的触发线（= 本值 + 1）永远到不了 |
 | `AGENT_REFLECT_MAX_FIRES` | `5` | 一次运行里最多**发起**几次反思。⚠️ **必须 ≥ `AGENT_REFLECT_MAX_LEVEL1` + `AGENT_REFLECT_MAX_LEVEL2` + 2（两个无条件检查点）**，否则第 2 级**永远轮不到**、或者"交付前那一眼"被计数型判据先占光。默认 `5 = 2 + 1 + 2`。⚠️ 这个组合配错**不报错、不影响交付**（反思照常触发、提醒照常注入、指标照常在涨，只有某些介入从不发生，而"很少见"与"不可能发生"在看板上长得一样），所以有一条配置自检把它打成 warning（只打一次 —— 它在每次工具结束都会被调到）；强制点被额度吃掉时另记 `agent_reflection_skipped_total{reason="cap"}`，让这次退化**看得见** |
 | `AGENT_REFLECT_MAX_LEVEL2` | `1` | 第 2 级（退回）上限：一次运行里最多**撤回**几次。`0` = 只提醒、绝不动上下文（**不是另一个开关**：总开关仍然只有 `AGENT_MULTISTEP_GUARD`）。⚠️ 触发线是**第 1 级上限 + 1**（默认第 3 次同类问题）——"先提醒 N 次、还不行才撤"；两个数是推导关系，不各配各的 |
-| `AGENT_REFLECT_TIMEOUT` | `20` | 反思自己那次模型调用的超时（秒）。⚠️ **必须设**（走旁路，不受 `AGENT_MAX_TURNS` 与主线超时约束）。⚠️ 与 `AGENT_HISTORY_COMPACT_TIMEOUT` **独立**：配置来源共用（同 `LLM_MODEL` / `LLM_API_KEY` / `LLM_API_BASE`），但 client 分开建 —— 超时是构造期参数，没法共用一个实例 |
+| `AGENT_REFLECT_TIMEOUT` | `20` | 反思自己那次模型调用的超时（秒）。⚠️ **必须设**（走旁路，不受 `AGENT_MAX_TURNS` 与主线超时约束）。⚠️ 与 `AGENT_HISTORY_COMPACT_TIMEOUT` **独立**：配置来源共用（同 `AGENT_LLM_MODEL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_API_BASE`，未配则回落 `LLM_*`），但 client 分开建 —— 超时是构造期参数，没法共用一个实例 |
 | `AGENT_REFLECT_WAIT_SECONDS` | `2` | 每次模型调用前最多等几秒（等还没跑完的反思把结论交上来），`0` = 不等。⚠️ 它**不是"只在收官前等"**：唯一能改模型输入的口子只有"模型调用之前"，在那个位置**看不到"这次是不是最后一次调用"**；阈值定得早时绝大多数情况等 0 秒，真正会等到的只有快收尾那几次。没赶上的会计进 `agent_reflection_late_total`（它在涨 ⇒ 阈值或超时配得不合适） |
 | `AGENT_TOOL_APPROVAL` | `0`（关） | **工具审批总开关**（2026-10-14 新增，加固阶段三）。打开后：模型要调**会留下东西**的工具（保存文件 / 生成图片）时，这一轮运行**就地停下来**等用户点头；批准后从断点接着跑（前面做过的检索/评审**不重做**），拒绝则模型收到"被拒"后自己想办法。⚠️ **默认关**，且打开是**对外可见的行为变化**：用户不点头就什么都做不成。⚠️ 新增一档结局 `awaiting`（**不是失败、也不算兜底**、不进 `agent_fallback_total`）—— 光给工具加审批而不接这一档的话，一次落盘请求会变成一条**错误报告**（探针实测）。⚠️ 审批是**逐个工具**的：同一条响应里没标审批的工具**照常执行完** ⇒ **标一个不保护一批** |
 | `AGENT_APPROVAL_TIMEOUT_SECONDS` | `600` | 等用户点头的上限（秒）。超时 ⇒ **终止这次任务**，界面展示"用户授权超时"，已产出部分照交并说明哪个动作没执行。⚠️ 这个时限**是自己管的**：SDK 没有审批超时原语，中断之后那次运行会一直挂着；实现是"待批项进队列时记下时刻 + 请求路径上惰性扫描"，不用后台定时任务（多副本下会重复触发） |
+| `AGENT_DELIVERY_REVIEW` | `auto` | **交付要不要先让人过目**（2026-12-04 新增）。此前完全由模型在 `deliver(needs_review=...)` 里自己声明 ⇒ 模型说"不用审"就等于不用审，而模型恰恰是会被注入内容影响的一方。现在服务端只能**往上抬**：`auto`（默认，交付正文命中注入特征时升级）/ `always`（所有交付都停，强合规场景用，代价是每轮都要人点）/ `off`（只看模型声明，行为同改造前）。升级时记 `agent_delivery_review_escalated_total{risk}`。⚠️ 刻意**不**按长度/敏感词这类启发式升级：误报会让审核被一路跳过，比不设还糟 |
+
+**五之二之二、长任务三重闸门：生产必须显式落闸（2026-12-05 新增）**
+
+代码里写着 ≠ 部署后生效。下面三项都**默认关**，于是最常见的线上形态是"代码齐了、配置
+一项没给"：长任务只受 `AGENT_MAX_TURNS`（12 圈）约束 —— 没有中途介入、没有成本上限、
+没有时长上限，而日志、文档、指标看起来都"有"。**上线前请显式给值**；确实有意不开，也请
+写 `=0` 并在评审里留一句，别让"没配"与"决定不配"长得一样。
+
+| 变量 | 不在生产落闸的后果 | 建议值 |
+|---|---|---|
+| `AGENT_MULTISTEP_GUARD` | 反思三级全不启动：跑偏 / 打转 / 卡住一路做完整件错事。**最贵的失败恰恰最不会被检查**（计数型判据对"动作很快、方向就错了"全程沉默） | `1`（想先稳妥就配 `AGENT_REFLECT_MAX_LEVEL2=0`：只提醒不撤回，两个无条件检查点仍然生效） |
+| `AGENT_RUN_TOKEN_BUDGET` | 一次运行没有 token 上限。账单要到**下一轮**（租户日额度）才被看见，而那时看起来是"用户额度不够"，不是"这一轮跑飞了" | `200000`（按最长正常任务的 2~3 倍定，先看 `agent_run_tokens_total` 的分布再收紧） |
+| `AGENT_RUN_TIMEOUT_SECONDS` | 没有墙钟上限 ⇒ 实际时长上界是**隐式**的 12 ×（模型 30s + 工具 20s）≈ 10 分钟，且没有人算得出它是怎么来的 | `600` |
+
+怎么确认落没落闸：
+
+* 启动日志一条 warning 列出**全部**未开的（`app.main._warn_about_disabled_guards`，仅生产环境）；
+* 指标 `agent_guard_unset_total{switch="multistep_guard"|"token_budget"|"run_timeout"}` —— 启动时每项各加 1，判断口径与上面那条日志是**同一份代码**（`src/agents/guardaudit.py`）；
+* 告警规则 `AgentGuardNotArmed` 在 `deploy/alerts.yml`。
+
+**五之二之四、长任务的两处"少而准"的干预：工具裁剪与事后沉淀（2026-12-05 新增）**
+
+这两项与上面三项同源（都是为了长任务不跑偏、不白跑），但**不放进"必须显式落闸"那张表**：
+它们的代价是"判断可能不准"，而不是"完全没有护栏"，所以默认关、按需打开，先看指标再调。
+
+| 变量 | 当前 | 说明 |
+|---|---|---|
+| `AGENT_TOOL_SELECT` | `off` | **检索式动态加载**（2026-12-05 新增）。`keyword` = 每次运行按本轮目标给工具打分，只挂"常驻那批 + 最相关的几个"，其余这轮不暴露。现状是**全量注册**：15 个工具（三个 `as_tool` 专家 + 评审 + 时间/算术/资产 + 记忆 + 交付 + 规划两件），配了工作区再加 2 个，每个都占一份 JSON Schema。打开省的是**每轮固定成本**，代价是"目标里没提到的能力"真的消失 —— 所以有两条保守底线：`keep` 里的工具永不裁（交付/时间/算术/落盘/资产回读/记忆/文件读写），可选工具一个都没命中就**原样全挂**。播 `agent_tool_select_total{result="all"|"narrowed"|"fallback"}` 与 `agent_tool_select_dropped_total`。⚠️ **MCP 工具不在裁剪范围**：SDK 只能按服务器挂载（`Agent(mcp_servers=...)`），没有按工具裁剪的开关 ⇒ MCP 的裁剪单元是 `AGENT_MCP_SERVERS` |
+| `AGENT_TOOL_SELECT_MAX` | `2` | 一次最多再挂几个**可选**工具（`keep` 那批不占额度，下限 1）。⚠️ 口径是"可选的上限"不是"总数上限"：按总数算的话，加一个工作区工具就会悄悄挤掉一个专家 —— 那正是"配了没效果"最难受的形态 |
+| `AGENT_TOOL_SELECT_KEEP` | 空（用默认那批） | 永不裁剪的工具名（逗号分隔）。默认：`deliver`、`get_current_time`、`calculate`、`save_text_asset`、`list_assets`、`read_asset`、`remember`、`recall_memory`、`forget`、`read_file`、`write_file`、`update_plan`、`finish_step` |
+| `AGENT_DELIVERY_VERIFY_NUMBERS` | `off` | **交付里的数字是不是算出来的**（2026-12-05 新增）。`nudge` = 正文里出现百分比/倍数/金额/合计这类结论、而**本轮没调过 `calculate`**（或只失败过）时，交付**照常发生**，另回给模型一句"去复算再重交"（新的正文会覆盖旧的）；播 `agent_delivery_unverified_numbers_total{kind}` 与 `agent_delivery_nudge_total`。⚠️ 刻意**只提醒不阻断**，且判据**只收窄不收宽**：挡住交付会让用户拿到的东西更少，而吵起来的模型会开始删数字 —— 删掉数字比算错数字更难救 |
+| `AGENT_RETRO_MEMORY` | `off` | **异常收尾的事后复盘**（2026-12-05 新增）。`on` = 运行因 `guard_stop` / `token_budget` / `run_timeout` / `max_turns` 收尾时，用**确定性模板**把「哪件事 + 怎么停的 + 卡在哪个工具几次」写成**一句**（≤200 字）`kind=feedback`、`source=retro` 的记忆，下一轮开始就能被注入。播 `agent_retro_written_total{exit_reason}` / `agent_retro_skipped_total{reason}`。⚠️ **不调模型**：熔断时刻通常已经在烧钱，且模板产出的是可核对的事实（工具名/次数），而模型复盘容易写成"下次要更仔细"这种没有回收价值的句子。⚠️ 写失败只 warning —— 熔断路径上抛异常，用户会收到一条错误报告 |
+| `AGENT_PLAN_REVIEW` | `on` | **计划修订的同步审批闸**（2026-12-05 新增）。`on` = `update_plan` 改**还没做的步骤**时，先由旁路模型按"已经发生的事实"（原始目标、已收尾步骤与结果、失败动作、动作顺序）裁定新路还通不通向原目标；被拒时计划**逐字节不变**，并回模型两条出路（按原计划继续 / 把卡住那步标 `blocked`）。评审不可用（没配 Key / 超时 / 输出解析不了 / 本开关关掉）一律**放行**并记 `unverified` —— 不能让挂掉的评审把任务卡死，终点还有交付检查。播 `agent_plan_revision_total{decision="allow"\|"forced"}`、`agent_plan_revision_denied_total{reason="goal_gap"\|"scope_shrink"\|"other"}`、`agent_plan_review_error_total{kind}`。⚠️ 默认**开**：这条闸就是"契约不许单方面改"的兑现，默认关等于又造一份"代码在、没启用" |
+| `AGENT_PLAN_REVIEW_TIMEOUT` | `8.0` | 计划评审的超时（秒，下限 0.5）。比反思的 20 秒**短**：它在关键路径上，执行者正等着它才能继续。超时按"评审不可用"处理（放行 + `unverified`），token 仍计入旁路预算（`agent_bypass_tokens_total{source="plan_review"}`） |
+
+怎么确认生效：
+
+* 工具裁剪：`curl /metrics | grep agent_tool_select_total` —— 全是 `result="all"` 说明可选工具没超过上限（等于没开），有 `narrowed` 才是真在工作；`fallback` 持续偏高说明目标描述与工具描述**对不上**（该改工具描述，不是调大上限）；
+* 数字核算：`agent_delivery_unverified_numbers_total` 按 `kind` 分 —— `percentage`/`money` 高说明模型在裸写数字；
+* 复盘沉淀：`agent_retro_skipped_total{reason="disabled"}` 一直涨 = 这个开关**从没打开过**（与 `AgentGuardNotArmed` 同一个坑，只是没配告警）。
+
+**规划本身没有开关，但"改计划"有一道闸：开局显式规划（`update_plan` / `finish_step`，2026-12-05 新增）**，
+因为它不需要"给不给值"这个决定 —— 用不用由模型按任务长短自己判断（短任务不该为流程
+买单），写进工具描述而不是写成拦截。它守的是"假完成"：完成标准必须含可核对物、标
+`done` 要有本轮成功动作支撑；计划是全程的 —— 中途可以改还没做的部分，已收尾的步骤
+（标题、预期、顺序）原样保留，全部收尾时 `closed` 变真。要看它有没有在工作，看
+`agent_plan_total{action="declared"|"revised"}`、`agent_plan_closed_total{outcome}`（`done`
+与 `blocked` 分开数，后者持续偏高说明任务普遍卡在同一个环节）与
+`agent_plan_rejected_total{reason}`（`unsupported` / `expect` / `result` 持续偏高，
+说明模型在硬凑；`dropped_settled` / `changed_settled` / `reordered` 出现，说明它在试
+改写已经发生的事）；交付时未收尾会记 `agent_plan_unfinished_delivery_total`。修订最后有没有
+被放行看 `agent_plan_revision_total{decision}`（`forced` 持续出现说明评审偏严、或任务本来
+就该换路），被拒原因看 `agent_plan_revision_denied_total{reason}`。
 
 **五之三、跨轮对话历史（2026-10-03 改为 PG + token 预算）**
 
@@ -334,6 +393,13 @@ PromQL 是全串匹配，写成 `le="1"` 不会报错，只会让该规则**永�
 | `AGENT_MCP_APPROVE` | 空 | 要人工审批的工具名（逗号分隔）。`write_file`（所有服务器）或 `fs.write_file`（只这个服务器）。裸名宁可多批，也不因同名工具漏批 |
 | `AGENT_MCP_TOOLS_WARN` | `24` | 单服务器工具数超此值告警（`0` = 不告警）。**只告警不截断**：静默砍工具会让模型缺能力且完全不知道 |
 | `AGENT_MCP_CACHE_TOOLS` | `1` | 缓存工具清单。每轮运行都会列一次；不缓存就是每轮往子进程一次完整往返 |
+| `AGENT_MCP_SANDBOX` | `strict` | **MCP 子进程沙箱档位**（2026-12-04 新增）：`off`（不额外限制，回退开关）/ `strict`（每次运行独立空 cwd + env 白名单）/ `container`（docker 硬边界）。⚠️ `strict` **不声称断网**：同一用户下的子进程没有跨平台的确定性禁网手段，它保证的是"拿不到仓库根的 cwd（`.env` 就在那儿）、拿不到环境里的密钥"；要硬边界就显式配镜像走 `container` |
+| `AGENT_MCP_NET` | `off` | 仅 `container` 档生效：`off` ⇒ `--network=none`；`allow` ⇒ 允许出网。默认关，因为 MCP 服务器的"最小可信面"是本地子进程，不是任意网络客户端 |
+| `AGENT_MCP_IMAGE` | 空 | `container` 档用的镜像。⚠️ 空值时**降级到 `strict` 并 warning**，不假装已经隔离 —— 一份没写镜像的配置在 container 档下要么起不来、要么"看起来隔离了其实没有"，后者更糟 |
+| `AGENT_MCP_MEMORY_MB` | `512` | `container` 档的 `--memory` 上限。⚠️ `strict` 档**不生效**（本文档不把声明式资源上限写成"已隔离"） |
+| `AGENT_MCP_MAX_PROCS` | `128` | `container` 档的 `--pids-limit`（防 fork 炸弹）。同样只在 `container` 档生效 |
+| `AGENT_MCP_SCRATCH` | `var/mcp` | 每个服务器的 scratch / cwd 根目录，只把它挂进容器的 `/work`；`strict` 档下它就是子进程的工作目录（每次运行独立、默认空） |
+| `AGENT_MCP_ENV_ALLOW` | 空 | 允许从父进程继承的**额外**环境变量（逗号分隔）。⚠️ 服务器配置里的 `env` 字段是运维显式写下的，视为可信、不受此白名单限制（很多服务器就靠它拿自己的 token）；从父进程继承的部分默认只留 `PATH` / `SYSTEMROOT` 一类"没有它跑不起来"的变量 |
 
 > **上线前必须确认的两件事**：
 > ① **启动日志里每个服务器实际暴露了哪些工具**（白名单写错一个名字，那个工具静默消失）；
@@ -374,6 +440,7 @@ PromQL 是全串匹配，写成 `le="1"` 不会报错，只会让该规则**永�
 | 变量 | 当前值 | 说明 |
 |---|---|---|
 | `LLM_API_KEY` / `LLM_API_BASE` / `LLM_MODEL` | 已配 / `api.deepseek.com` / `deepseek-chat` | 主模型（生成 / 压缩 / 反思 / 上下文补全）。变量名是中性的，换网关只改这三行 |
+| `AGENT_LLM_MODEL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_API_BASE` | 未设置（沿用上面三行） | 只给 **agent 链路**换模型时填这三行，可以只填其中一项（逐项回落）。填了之后 agent 的模型调用（主循环 / 专家 / 反思 / 历史压缩 / 记忆摘要）走新网关，**embedding 与 `CONTEXTUAL_MODEL` 不动**；作用范围与半覆盖的后果见 §五之二 |
 | `EMBEDDING_API_BASE` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | 已配 / SiliconFlow / `BAAI/bge-m3` | 检索用 embedding，与 LLM 分开配 |
 | `EMBEDDING_QUERY_PREFIX` | 已配（英文指令） | BGE 系靠它拉开区分度（实测 Top1 38% → 62%） |
 | `DB_URL` | 已配（指向容器内 PG） | 跨轮对话历史 **+** 被打断的运行现场（`agent_run_state`） **+** pgvector **+** 审核队列 **+** 会话归属 共用 |
@@ -597,7 +664,7 @@ curl -s localhost:8000/health/ready | python -m json.tool
        ⚠️ 同理，`llm_inter_chunk_seconds` **要求一次回答至少有两个 chunk** 才会出现
        第一个样本。所有请求都"一句话答完"时它不会出现，这是正常的；
        反过来，它在有长回答的时段仍然为空，才说明埋点没走到。
-16. [ ] `deploy/monitoring/alerts.yml` 已加载（**6 组 67 条**），且 `review_pending` 有"长时间 > 0"的告警
+16. [ ] `deploy/monitoring/alerts.yml` 已加载（**6 组 68 条**），且 `review_pending` 有"长时间 > 0"的告警
 17. [ ] `chatagent-slo` 组已加载（面板上能看到 **7 条**燃尽率规则 + 2 条预算余量规则；
        7 = availability 3 条 + latency 2 条 + stream_latency 2 条），
        且 `SLO.md` 的两张表与表达式一致（`pytest tests/test_monitoring_config.py` 会钉住）。

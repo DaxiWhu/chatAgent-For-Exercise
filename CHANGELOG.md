@@ -11,6 +11,180 @@
 
 ## [Unreleased]
 
+### 新增 — 计划修订的同步审批闸：改剩余的步骤要按"已经发生的事"裁定（2026-12-05）
+
+**① 计划从"执行者的自述"变成"契约"。** 规划工具上一版只守住"不能改已经发生的"
+（`plan.revise` 的三个拒绝原因），守不住"把目标偷偷改小"：原定路径不通时，执行者可以
+把剩余步骤换成更容易的事，然后宣布完成 —— 用户拿到的东西比原计划少，却看不出少在
+哪里。现在 `update_plan` 改**还没做**的部分要走一道同步审批（`src/agents/planreview.py`，
+`AGENT_PLAN_REVIEW` 默认 `on`）：
+
+| 环节 | 规定 |
+|---|---|
+| 申请 | 必须给 `reason`（≥8 字，并引用一件**已经发生**的事：某步 `blocked`、某工具失败、材料里没有那份数据）。首次写计划不用 |
+| 预检 | 一轮最多 5 次修订（被拒也占额度）、理由长度、`expect` 可核对、标题不重复、已收尾的不能动 —— 不过就退回，**不花一次模型调用** |
+| 裁定 | 旁路模型只看执行者改不了的事实（目标、已收尾步骤与结果、失败动作、动作顺序、拟改的剩余步骤）；申请理由标明"自述，可能与流水不符"。`deny` 三情形：新路不再覆盖目标的某部分 / 把成功标准改低 / 理由与流水对不上 |
+| 被拒 | 计划**逐字节不变**（断言 `as_dict()`），回模型拒绝理由 + 两条出路：按原计划继续，或把卡住那步标 `blocked`（标 `blocked` 不需要审批） |
+| 评审不可用 | 没配 Key / 超时（`AGENT_PLAN_REVIEW_TIMEOUT` 默认 8s）/ 输出解析不了 / 开关关掉 → **放行**并记 `unverified`。挂掉的评审不能把任务卡死，终点还有交付检查（`agent_delivery_discarded_total`） |
+
+**② 两条防僵局。** 同一轮连续被拒 2 次后第 3 次直接放行并记 `forced` —— 否则"原路走
+不通、新路不准走"；评审 token 计入旁路预算（`agent_bypass_tokens_total{source="plan_review"}`），
+超时比反思的 20 秒短，因为它在关键路径上，执行者正等着它才能继续。
+
+**③ 指标。** `agent_plan_revision_total{decision="allow"|"forced"}`、
+`agent_plan_revision_denied_total{reason="goal_gap"|"scope_shrink"|"other"}`、
+`agent_plan_review_error_total{kind}`，以及原有的
+`agent_plan_rejected_total{reason}` 新增两个值（`too_many_revisions` / `no_reason`）。
+
+**④ 测试与变异。** 新增 `tests/test_agent_planreview.py`（20 条：四类"实质变更"判定、
+证据顺序、deny 时计划逐字节不变、连续拒绝后放行、第 6 次修订不调评审、无理由/无变化不
+调评审、评审抛错按不可用放行）；`tests/test_agent_plan.py` 加 autouse fixture 把闸关掉
+（那份文件测计划本身）。变异 6/6 被抓：摘 deny 分支、摘 `material` 判定、摘修订上限、
+摘理由长度、fail-open 改 fail-closed、摘僵局保护。受影响面 222 passed；全量见下方回归。
+
+### 新增 — 开局显式规划：每步绑定一个可核对的结果（2026-12-05）
+
+**① 两个新工具：`update_plan` 开局写步骤，`finish_step` 收尾写产出了什么。**
+新增 `src/agents/plan.py`：`update_plan` 接收 1~12 步，每步是「标题 + 完成标准
+（`expect`）」，`context.plan` 记在本轮上下文里（不跨轮、不落盘）。`finish_step` 把
+某一步标成 `pending`/`doing`/`done`/`blocked` 并写 `result`。四道**结构性**校验，缺什么
+就把什么退回模型（`agent_plan_rejected_total{reason}` 计数，绝不静默吞掉）：
+
+| 校验 | 拦住的形态 |
+|---|---|
+| `expect` / `result` 必须含**可核对物**（数字、路径分隔符、引号引用、带扩展名的文件名） | 「写一个总结」「已处理」这类读完仍判断不了成没成的句子 |
+| 标 `done` 时本轮**成功动作数 ≥ 已完成步数** | 一步没动就把计划勾完 —— 最典型的假完成 |
+| `blocked` 必须写清卡在哪（≥12 字，不要求可核对物） | 「卡住了」等于没写。卡住的原因天生是叙述性的，硬要路径只会逼模型编一个 |
+| 计划可以改，但只能改**还没做**的那部分：已 `done`/`blocked` 的步骤按标题匹配原样带过去（状态与 `result` 保留），删掉它（`dropped_settled`）/ 改它的 `expect`（`changed_settled`）/ 重排它们的顺序（`reordered`）一律拒绝 | 改写历史式完成（把没做的步骤删掉、把做过的说法改漂亮） |
+| 全部收尾时 `closed` 置 `true`，按结局记 `agent_plan_closed_total{outcome="done"\|"blocked"}` | 计划没有终点标记，前端与统计都分不清"做完"与"做完了能做的" |
+
+**② 五处同步跟进，缺一处就会静默失效。** ① `policy.CAPABILITIES` 登记两个工具
+（`plan.write:run`，风险级 `write`）—— 不登记就是 `ToolDenied`；② `toolselect` 的
+`keep` 加这两个（不占裁剪额度）—— 裁掉等于给模型一个无法满足的约束；③ `steps.py` 的
+重复/震荡判据跳过记账类工具 —— `A→B→A→B` 会把"推进计划"读成打转并劝退模型；
+④ SSE 新增 `plan` 事件（`_turn_events` 里 0.35s 轮询 `context.plan` 快照，经同一个
+队列推出；它**不记 TTFT、不占预算**）—— 用户此前完全看不到进度；⑤ 审批快照带上
+计划，`resume` 时还原（`approval.carried_plan`）—— 恢复会新起 `TaskContext`，不搬会
+静默失效。另有反思证据加一行「已完成 x/y」、兜底的部分结果先列计划里没收尾的步骤。
+
+**③ 刻意不做：不强制规划、不阻断交付、不做状态机。** 短任务不该为流程买单，所以强制
+性写在工具描述里交给模型判断（本功能**没有新增任何环境变量**）；交付时计划未完成只回
+一句「还有 N 步没收尾（正文已经交付给用户了）」并要求补完或标 `blocked`，不挡正文
+（`agent_plan_unfinished_delivery_total`）；没有状态机、没有跳转表 —— 只有一份可核对
+的自述。⚠️ 这套东西挡的是**能被结构判出来的**假完成，挡不住"每步都做了但整体跑偏"，
+后者仍归反思检查点。
+
+**④ 计划是全程的，不是开局的一次性装饰。** 中途可以 `update_plan` 重写**还没做**的部分
+（`plan.revise`：已收尾的步骤按标题原样带过、`revision` 加一），因此计划从开局一直对得上
+最后一次交付；走到头时 `closed` 变真并记结局指标。这样"计划"才同时是给模型的路标、给
+服务端的判据、给用户看的进度。
+
+### 新增 — 长任务：闸门落闸可见、工具按需裁剪、数字核算提醒、异常收尾沉淀（2026-12-05）
+
+**① 三重闸门"代码齐了、配置没给"不再是静默的。** 新增 `src/agents/guardaudit.py`，
+把 `AGENT_MULTISTEP_GUARD` / `AGENT_RUN_TOKEN_BUDGET` / `AGENT_RUN_TIMEOUT_SECONDS`
+的"算不算落闸"收成一份口径（flag 档只认 `1/true/yes/on`；zero 档缺失、`<=0`、非数字
+都算没落闸），`app.main._warn_about_disabled_guards` 改调它 —— 启动日志一条 warning
+列出**全部**未开的，并**同时**每项播一次 `agent_guard_unset_total{switch=...}`
+（此前只打日志，于是"没落闸"在 `/metrics` 里根本看不见，也就没法告警）。配套新增
+告警规则 `AgentGuardNotArmed`（`agent_guard_unset_total > 0`，warning，10m）、
+`deploy/RUNBOOK.md` 对应处置章节、`PRODUCTION_CONFIG.md`
+「五之二之二、长任务三重闸门：生产必须显式落闸」。⚠️ 这三个开关都是**长任务**的护栏，
+默认关，而最常见的线上形态恰恰是"日志、文档、指标看起来都齐全，实际一项没给"。
+
+**② 检索式动态加载：按本轮目标裁剪工具清单（`AGENT_TOOL_SELECT`，默认 `off`）。**
+新增 `src/agents/toolselect.py`：按目标给工具打分（**名字命中 ×3、描述命中 ×1** ——
+名字是用户/模型真正在说的词），只挂"常驻那批 + 最相关的几个"，`runner.run_agent`
+在拿到 `context.goal` 之后用 `copy.copy(agent)` 换掉 `.tools`（**不改模块级单例**，
+也不在 resume 分支裁）。两条保守底线：`keep` 里的工具永不裁（交付/时间/算术/落盘/
+资产回读/记忆/文件读写），可选工具**一个都没命中就原样全挂**并记 `fallback`。
+播 `agent_tool_select_total{result=all|narrowed|fallback}` / `_dropped_total`。
+⚠️ **MCP 工具不在裁剪范围**：SDK 只能按**服务器**挂载，没有按工具裁剪的开关 ⇒
+MCP 的裁剪单元是 `AGENT_MCP_SERVERS`。
+
+**③ 交付里的数字是不是算出来的（`AGENT_DELIVERY_VERIFY_NUMBERS`，默认 `off`）。**
+新增 `src/agents/claims.py`：识别四类数字**结论**（百分比 / 倍数 / 金额 / 合计-均值），
+若本轮没调过 `calculate`（或只失败过），`deliver` **照常登记交付**（`state.delivered`
+仍是原文），另回给模型一句"去复算再重交一次"并播
+`agent_delivery_unverified_numbers_total{kind}`。⚠️ 刻意**只提醒不阻断**：正则必然有
+假阳性，挡住交付会让用户拿到更少，而吵起来的模型会开始删数字 —— 删数字比算错更难救。
+这是"JSON 正确但工具错了"里唯一**可确定性检测**的一类：正文与步骤清单对不上。
+
+**④ 异常收尾沉淀一句可复用的记忆（`AGENT_RETRO_MEMORY`，默认 `off`）。**
+新增 `src/agents/retro.py`：运行因 `guard_stop` / `token_budget` / `run_timeout` /
+`max_turns` 收尾时，用**确定性模板**（不调模型）把「哪件事 + 怎么停的 + 卡在哪个工具
+几次」写成一句 ≤200 字、`kind=feedback`/`source=retro` 的记忆，下一轮开始即可被注入。
+播 `agent_retro_written_total{exit_reason}` / `agent_retro_skipped_total{reason}`
+（`disabled` / `no_owner` / `no_goal` / `normal` / `error`）。⚠️ 熔断时刻通常已经在
+烧钱，所以不调模型；模板产出的是**可核对的事实**，而模型复盘容易写成"下次要更仔细"。
+写失败只 warning —— 熔断路径上抛异常，用户会收到一条错误报告。
+
+### 新增 — 工具调用安全体系与 MCP 沙箱（2026-12-04）
+
+**① 能力准入：默认拒绝，而不是默认放行。** 新增 `src/agents/policy.py`：每个本地
+工具必须在那里登记"它能碰到什么资产"（`fs.write:workspace` / `kb.read:tenant` /
+`output.deliver` …），检查放在 `tools._isolated` —— **所有**本地工具的唯一入口。
+表里没有的工具第一次调用就被拒绝并记 `agent_tool_denied_total{tool,reason}`。
+此前"这个工具能做什么"只隐含在函数体里，而模型不是可信调用方（它的参数由用户输入、
+检索资料、MCP 返回共同决定）。MCP 工具走另一条链路，不在本表管辖内。
+
+**② 项目空间读写：四条互相独立的保证。** 新增 `src/agents/workspace.py`，并把它接到
+`save_text_asset` / `generate_image` 的落盘上（原子写 + 覆盖前备份 + 单文件上限
+`AGENT_ASSET_MAX_BYTES`）。四条保证分别是：**牢房**（`resolve()` 后必须仍在 root 内，
+绝对路径 / `..` / 解析后才越界的符号链接一律拒绝）、**先读后改**（覆盖已存在文件必须
+带上读到的原文，与磁盘不一致就拒绝）、**原子写**（同目录临时文件 + `os.replace`）、
+**可回退**（覆盖前留一份到 `<root>/.backup/`；`.env` / 私钥 / `.git` / 云凭据目录直接
+拒绝写入 —— 它们的"回退"往往意味着密钥已经泄漏过）。
+
+**③ 新增可选的 `read_file` / `write_file` 工具（默认不暴露）。** `AGENT_WORKSPACE_DIR`
+为空时 `tools=[...]` 里根本没有这两个工具，现有行为逐字节不变；配置后才装配。覆盖写
+沿用同一套"先读后写"：本轮没读过、或读完之后文件被改过，都拒绝并要求重新读。
+
+**④ MCP 子进程沙箱：`off` / `strict`（默认）/ `container`。** 新增
+`src/agents/sandbox.py`，在 `mcp_bridge._build_one` 组装完参数后套用：`strict` 把 cwd
+换成每次运行独立的空目录（不再站在仓库根 —— `.env` 就在那儿）、env 收成白名单
+（`PATH` / `SYSTEMROOT` 一类 + `AGENT_MCP_ENV_ALLOW` 点名项；服务器配置里运维显式写下
+的 `env` 视为可信、原样保留）；`container` 用 docker 给文件系统 / 网络 / 权限硬边界
+（`--network=none --read-only --cap-drop ALL --security-opt no-new-privileges`）。
+⚠️ `strict` **不声称断网**：同一用户下的子进程没有跨平台的确定性禁网手段，文档里
+写明它保证的是"拿不到仓库根 cwd、拿不到环境里的密钥"。`container` 没配
+`AGENT_MCP_IMAGE` 时**降级到 strict 并 warning**，不假装已经隔离。
+
+**⑤ 交付人审：模型只能往上抬。** 此前 `deliver(needs_review=...)` 完全由模型自己声明，
+"模型觉得不用审"就等于不用审 —— 而模型恰恰是会被注入内容影响的一方。现在
+`approval.delivery_needs_approval` = 模型声明 **or** 服务端判据
+（`AGENT_DELIVERY_REVIEW`：`auto` 默认，交付正文命中注入特征时升级 / `always` /
+`off`），升级时记 `agent_delivery_review_escalated_total{risk}`。刻意不按长度、敏感词
+这类启发式升级：误报会让审核被一路跳过，比不设还糟。
+
+**⑥ MCP 返回的文本按不可信外部内容处理。** 命中注入特征的结果过 `guard.wrap_context`
+（与 `kb_search` 同一套结构边界与 warn/strip/block 策略），并记
+`agent_mcp_injection_total{server,tool,risk}`；没命中的结果原样返回，不改变
+"工具返回什么就是什么"的既有契约。
+
+### 修复 — 历史压缩与会话后端四处"看起来对、实际对不上"（2026-11-17）
+
+**① `run_compaction()` 现在返回本次覆盖的条目数。** 以前恒为 `None`，按返回值判断
+"这次压了几条"的调用方永远读到 `None`（当成没压），而压缩记录其实已经写了 ——
+监控上表现为"压缩在跑，指标说没压"。官方协议是 `-> None`，多返回一个 `int` 是兼容
+的超集，不改任何已有的调用方式。
+
+**② 摘要渲染开始认 `kind`。** 记忆候选块（`project` / `decision`）以前被渲染成
+`?: ...`，与 `_absorb_candidates` 对同一条目的处理口径不一致；现在 `type` 与 `kind`
+都认，两边看到的是同一句话。
+
+**③ 会话后端可用性不再谎报。** `_backend_ok` 以前只在"连不上"时翻 `False`，一条
+SQL 错（列名写错、迁移没跑）之后健康检查仍报"历史就绪"；并且 `session_for()`
+只构造对象（懒连接，一次库都不碰）就置 `True`。现在：任何操作失败都翻 `False`，
+只有真的读过 / 清过 / 探过库且成功才翻回 `True`；冷却期仍只对"连不上"生效，
+免得一条坏语句让所有租户的历史停 15 秒。
+
+**④ 清空历史失败时一并丢弃缓存的会话对象。** 以前只有超时分支会清缓存，通用异常
+分支会在进程里留下那份"已承诺删除"的上下文，下一轮接着用。
+
+**⑤ `_keep_from_by_tokens` 的"最新一轮无条件保留"写进注释并加了断言。** 这是设计
+不是漏判：`budget=0` 也切不掉最新一轮，否则模型连用户刚说的话都看不见。
+
 ### 变更 — 发布改为打 tag 才发；PR 门禁按"每次事件都跑的 job"登记（2026-11-08）
 
 **① `publish` 从"main 或 tag"改成"只有 tag"——顺带修了一个从没被触发过的链路。**

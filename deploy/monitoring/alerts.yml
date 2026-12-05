@@ -1191,6 +1191,28 @@ groups:
           description: "提醒与撤回都没能让模型跳出问题，机制主动中断了这次运行。用户侧表现是「这次答不出来」或只拿到半段内容。`problem` 是最近一次判出来的问题类型；**停因**（capped / not_found / not_fixed / side_effect）只在日志里，它回答的是「为什么退不了」。"
           runbook: "1) 日志搜「多步防护第 3 级：停止重试」，那条 warning 带停因；2) 停因 capped ⇒ 撤回额度用完了（`AGENT_REFLECT_MAX_LEVEL2`），先确认是不是同一个问题反复触发，再决定调额度而不是无脑加大；3) not_found ⇒ 那一步已经被 token 裁剪或历史压缩吃掉，撤回无处下手 ⇒ 查 `AGENT_HISTORY_TOKEN_LIMIT` 是否偏小、或压缩是否把步骤结构压没了；4) not_fixed ⇒ 撤了同类问题又出现 ⇒ 改 prompts/instructions，这是内容层的问题；5) side_effect ⇒ 出问题的动作是落盘类（不可撤）⇒ 看该工具是否该拆成「准备 + 提交」两步；6) 同时看 `agent_task_outcome_total{outcome=\"failed\"}` 确认用户侧影响面。"
 
+      - alert: AgentGuardNotArmed
+        # ★ 本组唯一一条**盯配置而不盯行为**的规则：其余都是"某事发生了 N 次"，
+        #   这条是"某些事永远不会发生"。
+        #   三道长任务闸门默认全关（反思 / token 预算 / 墙钟），于是典型线上形态是
+        #   代码齐了、文档写了、看板一片绿 —— 而长任务实际只受 `AGENT_MAX_TURNS`
+        #   （12 圈）约束。静默有两种含义，这一条负责把"闸门没开"那种喊出来。
+        # ⚠️ 与 AgentRevertFrequent / AgentGuardStopFrequent 是**互补**关系：那两条
+        #   只在闸门开着时才可能有序列，"没告警"既可能是没出问题、也可能是没开闸。
+        # ⚠️ 只在生产环境播（`app.main._warn_about_disabled_guards` 仅生产调用），
+        #   所以 staging / 开发环境没有这条序列 —— 那不是故障。
+        # ⚠️ counter 在启动时每项 +1、进程生命周期内不变 ⇒ 它一旦 firing 就会一直
+        #   firing（改完配置要重启才归零）。这是刻意的：配置没改就不该恢复。
+        expr: agent_guard_unset_total > 0
+        for: 10m
+        labels:
+          category: agent
+          severity: warning
+        annotations:
+          summary: "长任务闸门未启用（switch={{ $labels.switch }}）"
+          description: "生产环境启动时报出 {{ $labels.switch }} 这道闸门没开：multistep_guard = 反思三级全不生效；token_budget = 一次运行没有 token 上限；run_timeout = 一次运行没有墙钟上限。这不是故障，是配置拍板的结果 —— 但它意味着跑偏、原地打转、烧钱这三类失败目前没有任何自动介入。判断口径与日志用的是同一份代码（src/agents/guardaudit.py）。"
+          runbook: "1) 先确认是不是有意：问一句「这次上线决定不开闸门吗」，有记录就按记录关掉本条规则，并把结论写进 PRODUCTION_CONFIG.md 的评审记录；2) 运维侧核对：`docker compose --env-file .env -f deploy/app/docker-compose.yml exec app-stable env | grep -E 'AGENT_MULTISTEP_GUARD|AGENT_RUN_TOKEN_BUDGET|AGENT_RUN_TIMEOUT_SECONDS'` —— 没写、写 0、写错值（比如 200k）三种都算没落闸；3) 建议值见 PRODUCTION_CONFIG.md 的「长任务三重闸门」：AGENT_MULTISTEP_GUARD=1（想先稳妥就同时配 AGENT_REFLECT_MAX_LEVEL2=0：只提醒不撤回，两个无条件检查点仍然生效）、AGENT_RUN_TOKEN_BUDGET=200000、AGENT_RUN_TIMEOUT_SECONDS=600；4) 改完重启：启动日志里那条「长任务防护未启用」应当消失，`agent_guard_unset_total` 归零（counter 启动时各加一次，重启后才重新计）；5) 顺序建议：先开 token 预算与墙钟（只掐断，不改模型输入），观察一周 `agent_runs_total{exit_reason}` 的分布，再开反思闸门 —— 它会改变模型看到的输入，退回代价不再是零。"
+
       - alert: AgentRunTimeoutFrequent
         # ★ 一次运行撞到**墙钟上限**（2026-10-21 新增）。
         #   判据是"有发生"：它是终止性事件 —— 这一轮在注入口被停掉 ⇒ 没有答复正文，

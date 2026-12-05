@@ -18,6 +18,7 @@ chatAgent/
 │  │  ├─ frontline.py        入口 agent（判定 reply / transfer）+ 交付工具
 │  │  ├─ specialists.py      专家 agent（检索、文学创作…）
 │  │  ├─ tools.py            工具：检索 / 交付 / 落盘，以及时间 / 算术 / 资产回读
+│  │  ├─ plan.py             开局显式规划：步骤 + 可核对的完成标准
 │  │  ├─ approval.py         工具审批：`deliver(needs_review=True)` 停在交付前
 │  │  ├─ compaction.py       跨轮历史压缩
 │  │  └─ session.py          官方 `Session` 的 PG 后端（跨轮历史唯一载体）
@@ -152,7 +153,7 @@ pytest tests/ -q
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/v1/chat` | SSE 流式对话。事件：`token` 增量文本、`citations` 引用、`need_review` 需人工审核、`budget_exceeded` 超 token 预算、`timeout` 超请求总时限（终止性，其后无 `done`）、`stopped` 被用户停止（终止性，其后无 `done`）、`done` 结束、`error` 异常 |
+| POST | `/v1/chat` | SSE 流式对话。事件：`token` 增量文本、`plan` 计划步骤变化（仅本轮用过 `update_plan` 时才有，payload = 整份计划）、`citations` 引用、`need_review` 需人工审核、`budget_exceeded` 超 token 预算、`timeout` 超请求总时限（终止性，其后无 `done`）、`stopped` 被用户停止（终止性，其后无 `done`）、`done` 结束、`error` 异常 |
 | POST | `/v1/chat/resume` | **续跑停在审批上的运行**（SSE，事件同 `/v1/chat`）。body：`{thread_id}`。⚠️ 当前**恒回 409**：官方只在「产生 interruption」时给可恢复现场，而本项目唯一的中断点就是交付审批 ⇒ 那就该走 `/v1/review`；断流 / 超时那一类没有现场（官方明确写明留给应用自己），如实回 409 并指路「重发消息」 |
 | GET | `/v1/sessions/{thread_id}` | **会话状态快照**。纯读、幂等，返回 `status` / `resumable` / `draft` / `messages` / `citations` / `pending_review` |
 | POST | `/v1/sessions/{thread_id}/messages` | **任务执行中补一句话**（不触发运行、不占配额、无 SSE）。body：`{message}`。生效时机：本次运行的下一次模型调用 → 下一个 agent 节点 → 下一轮。支持 `Idempotency-Key`（重试不会写两遍）。会话后端不可用时 503（那份补充存不下来） |
@@ -503,6 +504,7 @@ request_review → END
 | `LLM_API_KEY` | 是 | **LLM** API Key（生成用） |
 | `LLM_API_BASE` | 否 | 默认 `https://api.deepseek.com` |
 | `LLM_MODEL` | 否 | 默认 `deepseek-chat` |
+| `AGENT_LLM_MODEL` / `AGENT_LLM_API_KEY` / `AGENT_LLM_API_BASE` | 否 | 只给 **agent 链路**换模型（主循环 / 专家 / 反思 / 历史压缩）。逐项回落 `LLM_MODEL` / `LLM_API_KEY` / `LLM_API_BASE`，留空即与今天一致；embedding 与 `CONTEXTUAL_MODEL` 不跟着换 |
 | `DB_URL` | 否 | PG 连接串。**跨轮历史 + 运行现场 + pgvector + 审核队列 + 会话归属共用**；留空则历史不可用、运行现场落内存（重启丢现场） |
 | `DOCS_DIR` | 否 | RAG 语料目录，默认 `data` |
 
@@ -974,6 +976,55 @@ schedule / dispatch 触发，不进 PR）。退出码分两种语义：手动跑
   它"，并说清三条出路。**只改文案、不摘工具**：运行中改变模型看到的世界，改坏了
   没人发现。计数 `agent_tool_give_up_total` 只在**刚好到线**那一次记。
 
+### 计划：开局把步骤和验收标准写下来
+
+长任务最容易坏在两头：**跑偏**（越走越远，回头才发现方向不对）和**假完成**（说"做完了"，
+其实什么都没做）。两者都源于同一个空洞——「做完」没有定义。所以给模型两个工具：
+`update_plan` 开局把步骤写下来，每步带一句**可核对的完成标准**（`expect`）；`finish_step`
+收尾时把「产出了什么」写回去（`result`）。四道结构性校验，缺一律退回模型：
+
+| 校验 | 拦住的形态 |
+|---|---|
+| `expect`/`result` 必须含**可核对物**（数字、路径、引号引用、带扩展名的文件名） | 「写一个总结」「已处理」这种读完仍无法判断成没成的句子 |
+| 标 `done` 时，本轮**成功动作数 ≥ 已完成步数** | 一步没动就把计划全勾掉——最典型的假完成 |
+| `blocked` 必须写清卡在哪（≥12 字） | 「卡住了」等于没写，下次还撞同一堵墙 |
+| 计划可以改，但只能改**还没做**的那部分（已 `done`/`blocked` 的标题与 `expect` 原样保留） | 整体重写把已完成的步骤删掉、改它的预期、或重排它们的先后顺序——都是改写历史式完成 |
+
+刻意**不**做的三件事：不强制开局必须规划（短任务不该为流程买单，写在工具描述里让模型
+自己判断）、不阻断交付（正文照交，只回一句「还有 N 步没收尾」让模型补完或标 `blocked`）、
+不当流程引擎（没有状态机，只有一份可核对的自述）。
+
+计划是**从头到尾**的，不是开局写死的一句话：做到一半发现后面该拆细或该换路，可以再调一次
+`update_plan` 改计划——已经 `done`/`blocked` 的步骤按标题匹配原样带过去（状态与 `result`
+一并保留），只替换还没做的部分，`revision` 加一。删掉已收尾的步骤（`dropped_settled`）、
+改它的预期（`changed_settled`）、调它们的先后顺序（`reordered`）都会被拒：这三种写法都是在
+改写已经发生的事。整份计划走到头（没有 `pending`/`doing`）时 `as_dict()` 的 `closed` 变
+`true`，并按结局记 `agent_plan_closed_total{outcome="done"|"blocked"}`——全绿是做完，混着
+`blocked` 是"做完了能做的"，两者分开数，否则完成率会把卡住的任务算成成功。
+
+改**剩下的步骤**不是执行者单方面的事：`plan.revise` 只能守住"不改已经发生的"，守不住
+"把目标偷偷改小"。所以实质性修订（未完成步的标题/预期/增减/顺序变了；原样重述不算）
+要走一道**同步审批闸**（`src/agents/planreview.py`，`AGENT_PLAN_REVIEW` 默认 `on`）：
+
+| 环节 | 规定 |
+|---|---|
+| 申请 | `update_plan` 改已有计划必须给 `reason`（≥8 字，并引用一件**已经发生**的事：某步 `blocked`、某工具失败、材料里没有那份数据）。首次写计划不用 |
+| 预检 | 修订次数上限（一轮 5 次，被拒也占额度）、理由长度、四道机械校验 —— 不过就直接退回，**不花模型调用** |
+| 裁定 | 旁路模型只看**执行者改不了的事实**：原始目标、已收尾步骤与结果、失败动作、动作顺序、拟改的剩余步骤；申请理由标明"自述，可能与流水不符"。判 `deny` 三情形：新路不再覆盖目标某部分 / 把成功标准改低 / 理由与流水对不上 |
+| 被拒 | 计划**逐字节不变**，回模型拒绝理由 + 两条出路：按原计划继续，或把卡住那步标 `blocked`（标 `blocked` 不需要审批） |
+| 评审不可用 | 关掉开关 / 没配 Key / 超时（默认 8s）/ 输出解析不了 → **放行**并记 `unverified`：挂掉的评审不能把任务卡死，终点还有交付检查 |
+
+防僵局两条：同一轮连续被拒 2 次后，第 3 次直接放行并记 `forced`（否则"原路不通、新路不准
+走"）；评审 token 计入旁路预算（`agent_bypass_tokens_total{source="plan_review"}`）。
+指标：`agent_plan_revision_total{decision="allow"|"forced"}`、
+`agent_plan_revision_denied_total{reason}`、`agent_plan_review_error_total{kind}`、
+`agent_plan_rejected_total{reason="too_many_revisions"|"no_reason"|"review_denied"}`。
+
+同时四处联动：`plan` 事件把步骤变化
+实时推给前端；审批中断恢复时计划随快照带走（否则恢复后计划静默失效）；反思检查点把
+「已完成 x/y」写进证据（旁路评估器据此判它有没有在假报进度）；兜底的部分结果会先把
+计划里没收尾的步骤列出来。
+
 ### 模型多给了参数：不再静默丢掉
 
 官方解析工具参数时用的是**没开严格模式**的 pydantic 模型 ⇒ 多出来的字段被**静默
@@ -986,7 +1037,7 @@ schedule / dispatch 触发，不进 PR）。退出码分两种语义：手动跑
 求差集即可。多出来的字段一律按**参数错**退回模型，文案里写清「多了哪些、只接受
 哪些」，让它一次改对。
 
-六处契约检查共用同一个异常（`ToolContractError`）：
+七处契约检查共用同一个异常（`ToolContractError`）：
 
 | 检查 | 拦住的形态 |
 |---|---|
@@ -996,6 +1047,7 @@ schedule / dispatch 触发，不进 PR）。退出码分两种语义：手动跑
 | `deliver` 正文为空 | 用户收到一片空白，而这一轮是成功的 |
 | `calculate` 表达式为空 / 不是算式 | 回一句"算不了"，模型当成算过了继续往下写 |
 | `read_asset` 指向落盘目录之外 | 读到任意文件（`../` 在字符串层面看不出来，只有 `resolve()` 之后才知道） |
+| 计划的完成标准/结果不可核对、标 `done` 却没有动作撑着 | 假完成：说做完了，其实一步没动（`plan.PlanRejected`） |
 
 ⚠️ **违约必须抛异常，不能返回一句"失败"**：返回文本在步骤清单里算 `ok`，兜底的
 "已完成清单"会把它列成做成了，失败只发生在用户打开文件的那一刻。这个异常继承

@@ -39,17 +39,18 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from agents import RunContextWrapper, function_tool
 
 from .. import observability
-from ..envutil import env_int
+from ..envutil import env_int, env_str
 from ..rag import guard
 from ..rag.retrieval import build_citations
-from . import approval, memory, memory_digest
+from . import approval, claims, memory, memory_digest, plan, planreview, policy, workspace
 from .context import TaskContext
-from .steps import ToolContractError, tool_error_handler
+from .steps import ToolContractError, steps_enabled, tool_error_handler
 from .toolpool import run_tool_step
 
 __all__ = [
     "calculate",
     "deliver",
+    "finish_step",
     "forget",
     "generate_image",
     "get_current_time",
@@ -61,6 +62,7 @@ __all__ = [
     "render_deck",
     "render_slide_deck",
     "save_text_asset",
+    "update_plan",
 ]
 
 DEFAULT_TOP_K = env_int("AGENT_KB_TOP_K", 3, lo=1)
@@ -182,6 +184,9 @@ def _isolated(tool: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
         async def inner(*args: Any, **kwargs: Any) -> Any:
+            # 能力准入放最前面：它不需要上下文、也不占线程，而且必须在**任何**
+            # 参数解析/落盘之前 —— 未登记的工具不该有机会碰到半行代码。
+            policy.check(tool)
             _reject_extra_args(tool, fn, args[0] if args else None)
             return await run_tool_step(fn, *args, tool=tool, **kwargs)
 
@@ -502,6 +507,126 @@ def read_asset(ctx: RunContextWrapper[TaskContext], name: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 项目空间读写（默认关闭：``AGENT_WORKSPACE_DIR`` 为空时**不暴露**这两个工具）
+#
+# 为什么默认关闭、而不是"默认允许但限制路径"
+# ------------------------------------------
+# 给模型一项"能改项目文件"的能力，哪怕围栏再密，也等于把"改写代码/配置"放进
+# 它的动作空间 —— 而注入载荷恰恰能左右"调什么、传什么"。默认关闭让**现有行为
+# 逐字节不变**（工具不出现在模型面前，评测与缓存都不受影响），要用的人显式打开。
+#
+# 打开之后的四条保证都在 ``workspace.Workspace`` 里（牢房 / 先读后改 / 原子写 /
+# 可回退），这里只做三件事：把"是否启用"读出来、把读过的正文记进
+# ``TaskContext.observed``、把覆盖前的比对做掉。
+#
+# ⚠️ 为什么不用 ``AGENT_ASSET_DIR``：资产目录是**产出**（可随手覆盖、可外发），
+# 项目空间是**源码**（覆盖要留备份、要和别人协作）。两者混在一起的后果是
+# "删掉草稿"与"删掉源码"用同一条权限。
+# --------------------------------------------------------------------------- #
+_FILE_RETURN_LIMIT = 20000
+"""单次 ``read_file`` 回给模型的字符上限。
+
+超出的部分不截断磁盘内容，只截断**模型看到的那一份**：截断后不能拿去当覆盖
+凭据（``workspace.write(observed=...)`` 会因原文不一致而拒绝），所以看长文件时
+模型只能分段读 / 局部改 —— 这正是想要的。
+"""
+
+
+def _project_workspace() -> workspace.Workspace | None:
+    """本次运行的项目工作区；未配置时返回 ``None``（= 工具不暴露）。"""
+    root = env_str("AGENT_WORKSPACE_DIR", "")
+    if not root:
+        return None
+    return workspace.Workspace(
+        Path(root).expanduser(),
+        max_bytes=env_int("AGENT_WORKSPACE_MAX_BYTES", 1_000_000, lo=0) or None,
+    )
+
+
+def workspace_tools() -> list[Any]:
+    """启用项目空间读写时返回工具；未启用返回空列表。
+
+    由 ``frontline`` 在装配时调用：未配置就**不出现**在 ``tools=[...]`` 里，
+    模型看不到、也不会为它多花一次决策。
+    """
+    return [read_file, write_file] if _project_workspace() is not None else []
+
+
+@function_tool(failure_error_function=tool_error_handler("read_file"))
+@_isolated("read_file")
+def read_file(ctx: RunContextWrapper[TaskContext], path: str) -> str:
+    """读取项目空间内的一个 UTF-8 文本文件。
+
+    改某个文件之前**先用它读一遍**：覆盖已有文件时服务端会比对"你读到的正文"
+    与磁盘现状，没读过就会被拒绝。这不是多余的确认 —— 凭记忆整段重写会把别人
+    这几轮改的内容一起覆盖掉，而且覆盖后没有任何地方能看出丢过东西。
+
+    Args:
+        path: 项目空间内的**相对**路径（例如 ``src/agents/tools.py``）。
+            不接受绝对路径与 ``..``。
+    """
+    ws = _project_workspace()
+    if ws is None:
+        raise ToolContractError(
+            "项目空间读写没有启用（AGENT_WORKSPACE_DIR 为空）：read_file 不可用。"
+            "需要读取项目内文件时，请让使用者先配置工作区目录。"
+        )
+    rel = (path or "").strip()
+    text = ws.read(rel)
+    ctx.context.observed[rel] = text
+    if len(text) > _FILE_RETURN_LIMIT:
+        return (
+            text[:_FILE_RETURN_LIMIT]
+            + f"\n…（全文共 {len(text)} 字符，这里只显示前 {_FILE_RETURN_LIMIT} 字符；"
+            "要改它请只改你能确认的部分，服务端会以全文做覆盖校验。）"
+        )
+    return text
+
+
+@function_tool(failure_error_function=tool_error_handler("write_file"))
+@_isolated("write_file")
+def write_file(ctx: RunContextWrapper[TaskContext], path: str, content: str) -> str:
+    """在项目空间内新建或整份改写一个文本文件。
+
+    新建：直接写。
+    改写：**必须先在本轮用 ``read_file`` 读过它**，且读完之后文件没被别人改过；
+    否则拒绝。写入是原子的（不会留下半截文件），覆盖前会在
+    ``<工作区>/.backup/`` 留一份旧内容。
+
+    它只能写工作区里的相对路径：绝对路径、``..``、符号链接逃逸、``.env`` /
+    私钥 / 证书 / ``.git`` 一律拒绝。删除文件不在本工具范围内。
+
+    Args:
+        path: 项目空间内的相对路径。
+        content: 文件的**完整**新正文（整份替换，不是追加）。
+    """
+    ws = _project_workspace()
+    if ws is None:
+        raise ToolContractError(
+            "项目空间读写没有启用（AGENT_WORKSPACE_DIR 为空）：write_file 不可用。"
+        )
+    rel = (path or "").strip()
+    state = ctx.context
+    if ws.classify(rel) == "overwrite":
+        seen = state.observed.get(rel)
+        if seen is None:
+            raise ToolContractError(
+                f"{rel} 已经存在。改已有文件前必须先用 read_file 读一遍（本轮内）—— "
+                "凭记忆整段重写会把别人这几轮的修改一起覆盖掉。"
+            )
+        current = ws.read(rel)
+        if current != seen:
+            raise ToolContractError(
+                f"{rel} 在你读取之后被改过：请重新 read_file，再基于最新内容改写。"
+            )
+        ws.write(rel, content, require_observed=True, observed=seen)
+    else:
+        ws.write(rel, content)
+    state.observed[rel] = content
+    return f"已写入 {rel}（{len(content)} 字符，{len(content.encode('utf-8'))} 字节）。"
+
+
+# --------------------------------------------------------------------------- #
 # 检索：真实知识库（按租户分片的检索器由上下文注入）
 # --------------------------------------------------------------------------- #
 @function_tool(failure_error_function=tool_error_handler("kb_search"))
@@ -579,6 +704,204 @@ def kb_search(ctx: RunContextWrapper[TaskContext], query: str, top_k: int = DEFA
 
 
 # --------------------------------------------------------------------------- #
+# 任务计划：开局把步骤摊开，每一步绑定一个可核对的结果（2026-12-05）
+#
+# 为什么要有它
+# ------------
+# 在这之前，"进度"只存在于两个地方：模型自己写在正文里的清单（压缩会吃掉，也没法
+# 核对），以及 StepLog 的动作流水（只有"调了什么"，没有"要做出什么"）。于是出现两种
+# 假象：① 假完成 —— 说"三步都做完了"，实际只调了一次检索；② 跑偏 —— 做到一半换成
+# 别的目标，用户直到交付才发现。
+#
+# 这里把"要做出什么"变成数据：每一步带 ``expect``（可核对物），完成时报 ``result``
+# （同一把尺子），由 ``plan`` 模块做结构性校验 —— 不判断内容对不对（那做不到），只
+# 拒绝"没有任何可核对物"和"零动作的完成声明"。
+#
+# 为什么不做强制拦截：短任务本来不必规划（用户口径 2026-12-05），让模型自己判断；
+# 计划没做完也不挡交付，只提醒一次并放行 —— 挡住交付只会让用户拿到更少的东西。
+# --------------------------------------------------------------------------- #
+def _ok_actions_this_run(context: TaskContext) -> int:
+    """本轮**已经成功**的非计划类工具动作数。
+
+    这是"假完成"唯一的客观对照物：每一步的完成都该有动作撑着。计划自己的两个工具
+    （``update_plan``/``finish_step``）不算动作 —— 否则反复标完成就能把计数刷上去。
+    """
+    return sum(
+        1
+        for step in getattr(getattr(context, "steps", None), "steps", ()) or ()
+        if getattr(step, "status", "") == "ok"
+        and getattr(step, "tool", "") not in plan.PLAN_TOOLS
+    )
+
+
+@function_tool(failure_error_function=tool_error_handler("update_plan"))
+@_isolated("update_plan")
+def update_plan(
+    ctx: RunContextWrapper[TaskContext],
+    steps: list[plan.PlanStepInput],
+    reason: str = "",
+) -> str:
+    """为这次任务写下**显式计划**：2~6 步，每一步绑定一个可核对的结果。
+
+    什么时候用：这次要做的事需要多步、多个工具配合、中途可能偏离目标时（例如"查资料
+    → 算清楚 → 写成文档 → 交付"）。**一开始就调用**，不要做到一半才补计划。
+
+    计划要覆盖**从开局到最后交付**的整条路：最后一步通常就是"把结果交付出去"。
+    中途发现路走不通或该拆得更细：可以再调一次本工具改计划 —— 已经标过 done/blocked
+    的步骤必须按原样保留（标题与预期都不变），只改还没做的部分。删掉已收尾的步骤、
+    改它的预期、或调整它们的先后顺序，都会被拒绝。
+
+    什么时候不用：一句话能答完、单次检索就能回答、纯闲聊 —— 这些不需要计划，
+    调用本工具只会多绕一圈。
+
+    Args:
+        steps: 按执行顺序排列的步骤，通常 2~6 步（最多 12 步）。每一步都要给：
+            - title：这一步要做什么，一句话说清（≥6 字）；
+            - expect：**预期结果**，必须含可核对物 —— 数字、文件路径、引用的原文片段、
+              带扩展名的文件名。写"完成调研"这种没有核对物的不算。
+              例：「3 条结论，每条带 [n] 出处」「var/agent_assets/report.md 写出 2KB 以上」
+              「算出 2025 年同比增幅，保留两位小数」。
+        reason: **只在改已有计划时必填**：为什么改，至少 8 字，并引用一件已经发生的
+            事（某步 blocked / 某工具连续失败 / 材料里没有那份数据）。首次写计划不用。
+            评审会拿它和工具流水对照 —— 说不清依据的改路会被要求先提供依据。
+
+    Returns:
+        计划已记录时的下一步提示；被拒时 ToolContractError 会带着"缺什么"回给你。
+    """
+    context = ctx.context
+    if not isinstance(context, TaskContext):
+        raise ToolContractError("update_plan 需要任务上下文：这次无法记录计划。")
+    existing = context.plan
+    try:
+        # 有旧计划就"改还没做的那部分"：已经 done/blocked 的步骤必须原样留下，
+        # 其余随便改（理由见 plan.revise 的 docstring）。计划不是开头写死的一句话，
+        # 它要从头到尾都对得上实际做法。
+        fresh = plan.build(steps) if existing is None else plan.revise(existing, steps)
+    except plan.PlanRejected as rejected:
+        observability.counter("agent_plan_rejected_total", reason=rejected.reason)
+        raise
+    if existing is not None:
+        # 修订要过审批闸：``plan.revise`` 只守机械形状，看不出"新路已经把目标改小了"。
+        # 顺序固定 —— 先确定性预检（不调模型），再送审，最后才应用。前两步任何一步
+        # 不过，``context.plan`` 都保持原样（逐字节不变，见 ``planreview`` 的说明）。
+        if not planreview.material(existing, fresh):
+            return (
+                "计划没有变化（未完成部分的标题与预期都没变），不记修订。\n"
+                + existing.render()
+            )
+        book = planreview.state(context)
+        if book.revisions >= planreview.MAX_REVISIONS:
+            observability.counter("agent_plan_rejected_total", reason="too_many_revisions")
+            raise plan.PlanRejected(
+                f"这一轮已经修订过 {book.revisions} 次计划（上限 "
+                f"{planreview.MAX_REVISIONS} 次）。请回到当前计划继续做；"
+                "确实做不下去的步骤用 finish_step 标成 blocked 并写清卡在哪"
+                "（标 blocked 不需要审批），再决定怎么收尾。",
+                "too_many_revisions",
+            )
+        note = " ".join(str(reason or "").split())
+        if len(note) < planreview.MIN_REASON_CHARS:
+            observability.counter("agent_plan_rejected_total", reason="no_reason")
+            raise plan.PlanRejected(
+                "改计划必须说明**为什么**要改（reason 至少 "
+                f"{planreview.MIN_REASON_CHARS} 字，并引用一件已经发生的事）。"
+                "例如「第 2 步 blocked：知识库里没有 2026 年的条款」。"
+                "没有依据的改路，评审无从判断新路还通不通向原目标。",
+                "no_reason",
+            )
+        decision = planreview.decide(context, fresh, reason=note)
+        if not decision.allow:
+            raise plan.PlanRejected(
+                f"计划修订被拒（{decision.problem}）：{decision.reason}\n"
+                "计划保持原样。两条出路：① 按现在的计划继续做；"
+                "② 把确实做不下去的那一步用 finish_step 标成 blocked 并写清卡在哪"
+                "（标 blocked 不需要审批），再决定怎么收尾。",
+                "review_denied",
+            )
+        book.revisions += 1
+        book.denied = 0
+        observability.counter("agent_plan_revision_total", decision=decision.status)
+    action = "revised" if existing is not None else "declared"
+    context.plan = fresh
+    observability.counter("agent_plan_total", action=action)
+    kept = "" if existing is None else (
+        f"（已收尾的 {existing.counts()['done'] + existing.counts()['blocked']} 步原样保留，"
+        "其余换成了新写法）"
+    )
+    nxt = next((s for s in fresh.steps if s.status in ("pending", "doing")), None)
+    return (
+        f"计划已记录（{len(fresh.steps)} 步，编号 {fresh.steps[0].id}~{fresh.steps[-1].id}）"
+        f"{kept}：\n"
+        + fresh.render()
+        + (
+            f"\n下一步做第 {nxt.id} 步。每做完一步就用 finish_step 标 done，并把这一步"
+            "**产出的具体结果**（数字 / 文件路径 / 引用片段）写进 result。"
+            if nxt is not None
+            else "\n计划已经全部收尾，可以交付了。"
+        )
+    )
+
+
+@function_tool(failure_error_function=tool_error_handler("finish_step"))
+@_isolated("finish_step")
+def finish_step(
+    ctx: RunContextWrapper[TaskContext],
+    step_id: str,
+    status: str = "done",
+    result: str = "",
+) -> str:
+    """更新计划里某一步的进度 —— **每做完一步就调用一次**，别等全部做完再补。
+
+    Args:
+        step_id: update_plan 返回的步骤编号（"1"、"2"……）。
+        status: done = 做完了；blocked = 做不下去/不需要了（必须写清卡在哪）；
+            doing = 正在做。
+        result: 这一步的结果。done 时写**产出了什么**，blocked 时写**卡在哪**
+            （缺什么、谁才能解、下一步怎么办）。必须含可核对物：数字、文件路径、
+            引用的原文片段 —— 只写"已完成""已处理"会被拒，因为读完仍然看不出
+            这一步到底成没成。
+
+    Returns:
+        最新的完成度与剩余步骤；被拒时 ToolContractError 会说明缺什么。
+    """
+    context = ctx.context
+    if not isinstance(context, TaskContext):
+        raise ToolContractError("finish_step 需要任务上下文：这次无法更新计划。")
+    current = context.plan
+    if current is None:
+        raise plan.PlanRejected(
+            "还没有计划：先用 update_plan 写下这次要做哪几步，再用本工具更新进度。",
+            "no_plan",
+        )
+    try:
+        step = plan.mark(
+            current,
+            step_id,
+            status,
+            result,
+            ok_actions=_ok_actions_this_run(context),
+        )
+    except plan.PlanRejected as rejected:
+        observability.counter("agent_plan_rejected_total", reason=rejected.reason)
+        raise
+    observability.counter("agent_plan_step_total", status=step.status)
+    counts = current.counts()
+    if current.closed():
+        # 计划走到头了：done 全绿是"做完"，混着 blocked 是"做完了能做的"。
+        # 两种都算收尾，但要分开数 —— 否则"计划完成率"会把卡住的任务算成成功。
+        outcome = "blocked" if counts["blocked"] else "done"
+        observability.counter("agent_plan_closed_total", outcome=outcome)
+    head = (
+        f"第 {step.id} 步已标成 {step.status}"
+        f"（{counts['done']}/{len(current.steps)} 已完成）。"
+    )
+    left = current.unfinished()
+    if not left:
+        return head + " 计划已全部收尾，可以交付了。"
+    return head + "还没收尾：" + "；".join(f"{s.id}. {s.title}" for s in left[:5]) + "。"
+
+
+# --------------------------------------------------------------------------- #
 # 落盘：确定性步骤
 #
 # ⚠️ 两个落盘工具都挂了 ``needs_approval``（加固阶段三）—— 它们**撤销不了**
@@ -588,6 +911,12 @@ def kb_search(ctx: RunContextWrapper[TaskContext], query: str, top_k: int = DEFA
 # 回调读的是总开关 ``AGENT_TOOL_APPROVAL``（**默认关**）：关着时这两个工具的行为与
 # 改造前逐字节一致。开与关的差别、以及"停下来"之后要配套什么，见 ``approval`` 模块。
 # --------------------------------------------------------------------------- #
+def _asset_workspace(base: Path) -> workspace.Workspace:
+    """资产目录的写入口：单文件上限由 ``AGENT_ASSET_MAX_BYTES`` 控制（0 = 不限）。"""
+    limit = env_int("AGENT_ASSET_MAX_BYTES", 8_000_000, lo=0)
+    return workspace.Workspace(base, max_bytes=limit or None)
+
+
 @function_tool(
     failure_error_function=tool_error_handler("save_text_asset"),
     needs_approval=approval.needs_approval_callback,
@@ -613,9 +942,12 @@ def save_text_asset(ctx: RunContextWrapper[TaskContext], name: str, content: str
             "就不要调用本工具。"
         )
     base = context.asset_dir if isinstance(context, TaskContext) else Path("var/agent_assets")
-    path = _ensure_dir(Path(base)) / f"{_safe_name(name, 'asset')}.txt"
-    # newline=""：与项目"源码/落盘一律 LF"的纪律一致；Windows 上默认会把 \n 换成 \r\n。
-    path.write_text(content, encoding="utf-8", newline="")
+    # 落盘走 workspace：原子写（临时文件 + os.replace）—— 写到一半被杀只会留下临时
+    # 文件，不会留下半截正文；半截正文最坏的地方是下一轮 read_asset 会把那半截当成
+    # "上一版稿子"继续改，而错误已经沉淀进文件里了。覆盖前另有备份与单文件上限。
+    path = _asset_workspace(_ensure_dir(Path(base))).write(
+        f"{_safe_name(name, 'asset')}.txt", content
+    )
     if isinstance(context, TaskContext):
         context.assets.append(str(path))
         context.stats.assets += 1
@@ -651,11 +983,9 @@ def generate_image(ctx: RunContextWrapper[TaskContext], prompt: str, style: str 
             "请把主体 / 构图 / 光线写清楚再调一次。"
         )
     base = context.asset_dir if isinstance(context, TaskContext) else Path("var/agent_assets")
-    path = _ensure_dir(Path(base)) / f"{_safe_name(prompt, 'image')}.prompt.txt"
-    path.write_text(
+    path = _asset_workspace(_ensure_dir(Path(base))).write(
+        f"{_safe_name(prompt, 'image')}.prompt.txt",
         f"[placeholder image]\nprompt: {prompt}\nstyle: {style}\n",
-        encoding="utf-8",
-        newline="",
     )
     if isinstance(context, TaskContext):
         context.assets.append(str(path))
@@ -683,7 +1013,29 @@ def generate_image(ctx: RunContextWrapper[TaskContext], prompt: str, style: str 
 # ⚠️ 调用它不是强制的：模型不调，``runner`` 照旧用 ``final_output`` 作为答复，
 # 行为与改造前逐字节一致。所以"模型忘了调"的后果是**少了一道自选的审核**，
 # 不是"用户收不到东西"。
+#
+# 数字结论的核算提醒（2026-12-05）
+# ------------------------------
+# "JSON 拼对了、工具也调了，但用的工具不对"最常见的落点是**数字**：正文写「同比增长
+# 23.5%」，而这一轮从没调过 ``calculate`` —— 读起来像算出来的，实际没人算过。
+# 处理放在交付**之后**，且只提醒不阻断（判据是正则，假阳性必然有；挡住交付会让用户
+# 拿到的东西变少，理由见 ``claims`` 模块 docstring）。开关 ``AGENT_DELIVERY_VERIFY_NUMBERS``
+# 默认 off，与其它"会改变模型所见"的能力同一条惯例。
 # --------------------------------------------------------------------------- #
+def _calculated_this_run(context: TaskContext) -> bool | None:
+    """本轮算过没有：``True`` / ``False`` / ``None``（看不出来）。
+
+    ``None`` 只在**步骤记录整个关掉**时出现（``AGENT_TOOL_STEPS=0``）：那时清单为空是
+    "没记录"而不是"没调用"，据此提醒等于凭空指控，所以直接放弃这一次判断。
+    """
+    if not steps_enabled():
+        return None
+    for step in getattr(getattr(context, "steps", None), "steps", ()) or ():
+        if getattr(step, "tool", "") == "calculate" and getattr(step, "status", "") != "failed":
+            return True
+    return False
+
+
 @function_tool(
     failure_error_function=tool_error_handler("deliver"),
     needs_approval=approval.delivery_needs_approval,
@@ -721,6 +1073,22 @@ def deliver(ctx: RunContextWrapper[TaskContext], content: str, needs_review: boo
     observability.counter(
         "agent_delivery_total", reviewed="true" if needs_review else "false"
     )
+    # ★ 交付**已经发生**（用户能拿到这份正文了，见 runner 里"交付物优先取
+    #   context.delivered"那段）。下面只是给模型一句可执行的补充，不是把这次交付作废。
+    #
+    # 计划没做完：同样只提醒、不阻断（用户口径 2026-12-05：提醒一次并放行）。
+    # 注意顺序 —— 这里排在数字核算之前：完成度对不上比"数字没算过"更严重。
+    if context.plan is not None:
+        left = plan.notice_unfinished(context.plan)
+        if left:
+            observability.counter("agent_plan_unfinished_delivery_total")
+            return left
+    if claims.mode() == "nudge" and _calculated_this_run(context) is False:
+        found = claims.claims_in(text)
+        if found:
+            claims.report_claims(found)
+            observability.counter("agent_delivery_nudge_total")
+            return claims.reminder(found)
     return "已交付（人工已过目）。" if needs_review else "已交付。"
 
 

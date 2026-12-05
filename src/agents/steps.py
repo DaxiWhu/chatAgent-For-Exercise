@@ -138,6 +138,15 @@ class ToolContractError(_ModelBehaviorError):  # type: ignore[valid-type,misc]
 _MAX_DETAIL = 200
 """结果 / 错误摘要的长度上限。只记**摘要**，原文不进日志（与项目口径一致）。"""
 
+#: 记账类工具：它们描述"打算做什么 / 做到哪了"，本身**不是动作**。
+#:
+#: 为什么要单独列出来：``A→B→A→B`` 的判据会把「update_plan → finish_step →
+#: update_plan」读成打转 —— 但那恰恰是**正常的计划推进**。把记账当动作，等于
+#: 让"认真登记进度"的行为触发"你在打转"的劝退，方向正好反了。
+#: 也与 ``plan.PLAN_TOOLS`` 同源；这里不 import plan（steps 是更底层的一层，
+#: 反向依赖会成环），所以宁可两处各写一次，改一处时要同时改另一处。
+_BOOKKEEPING_TOOLS = frozenset({"update_plan", "finish_step"})
+
 _CYCLE_PERIODS = (2, 3)
 """判"来回震荡"时检查的模式长度。
 
@@ -516,7 +525,8 @@ class StepLog:
         """
         counts: dict[str, int] = {}
         for step in self.steps:
-            if step.settled and step.fingerprint:
+            # 记账类不算"同一动作"（见 ``_BOOKKEEPING_TOOLS``）：反复更新计划是正常推进。
+            if step.settled and step.fingerprint and step.tool not in _BOOKKEEPING_TOOLS:
                 counts[step.fingerprint] = counts.get(step.fingerprint, 0) + 1
         return {fp: n for fp, n in counts.items() if n >= 2}
 
@@ -539,6 +549,9 @@ class StepLog:
         tail: list[str] = []
         for step in reversed(self.steps):
             if not step.settled:
+                continue
+            # 记账类**跳过**（不是停）：它既不构成"动作"，也不代表"认不出"。
+            if step.tool in _BOOKKEEPING_TOOLS:
                 continue
             if not step.fingerprint:
                 break
@@ -712,10 +725,15 @@ class StepLog:
         #    **之前**那几次。放到后面就会把自己算进去 ⇒ 每一次调用都被判成重复，
         #    "打转"指标直接等于总调用数，而症状是"指标看着有数、其实全是噪声"。
         #    空指纹（没配到参数的步骤）不参与：把它们算作"同一动作"会凭空造出重复。
-        repeated = bool(step.fingerprint) and self._count_settled(step.fingerprint) > 0
+        bookkeeping = step.tool in _BOOKKEEPING_TOOLS
+        repeated = (
+            not bookkeeping
+            and bool(step.fingerprint)
+            and self._count_settled(step.fingerprint) > 0
+        )
         # 震荡同样必须在设 settled **之前**读一次尾部 —— 定格之后这一步就进了序列，
         # 只有"之前 / 之后"比较才知道这一拍有没有**多转一整圈**。
-        cycle_before = self.tail_cycle()
+        cycle_before = None if bookkeeping else self.tail_cycle()
         step.settled = True
         step.status = status
         step.reason = reason
@@ -728,8 +746,8 @@ class StepLog:
         )
         if repeated:
             observability.counter("agent_action_repeats_total", tool=step.tool)
-        cycle_after = self.tail_cycle()
-        if cycle_after[1] > cycle_before[1]:
+        cycle_after = (0, 0) if bookkeeping else self.tail_cycle()
+        if cycle_before is not None and cycle_after[1] > cycle_before[1]:
             # 口径：**每多转一整圈记一次**（不是"震荡事件数"）。A→B→A→B 记 1，
             # 再来一轮 A→B 记 2 ⇒ `sum` 直接就是"多转了几圈"。
             observability.counter(
