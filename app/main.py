@@ -1115,7 +1115,7 @@ async def _report_agent_history_backend() -> None:
     )
     if ok:
         logging.info(
-            "跨轮对话历史就绪：后端=%s 输入预算=%s token 存储=不过期不清理",
+            "跨轮对话历史就绪：后端=%s 窗口预算=%s token 存储=不过期不清理",
             intent,
             config.AGENT_HISTORY_TOKEN_LIMIT or "不限",
         )
@@ -1602,6 +1602,7 @@ def _session_view(thread_id: str, *, held=None, record=None,
             # "AI 判了 0 分"，而真相是"没有人评过"。
             "score": None,
             "feedback": (record or {}).get("feedback") or "",
+            "execution": (record or {}).get("execution"),
             "error": None,
         }
 
@@ -2735,7 +2736,8 @@ async def _hold_for_review(session_id: str, outcome, tenant: str, *, reason: str
 async def _stream_run(turn, req_kind: str, tenant: str = "",
                       subject: str = "", thread_id: str = "", budget=None,
                       disconnect=None, reserved: int = 0, timeout: float = 0,
-                      idem_key: str = "", idem_fp: str = "", run_id: str = ""):
+                      idem_key: str = "", idem_fp: str = "", run_id: str = "",
+                      report_delivery_mode: bool = False):
     """跑一轮官方 agent 运行，把它的输出转成 SSE 事件。
 
     turn: 这一轮的输入（``src.turn.TurnRequest``）：用户原话、会话编号、租户、
@@ -2782,6 +2784,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
         否则"刚启动的那一瞬间"是停不了的）。
 
     事件类型：
+      delivery_mode    —— X-Report-Delivery-Mode: 1 请求下，在第一段正文前报告交付方式
       token            —— 逐段生成的正文
       plan             —— 计划步骤变化（整份计划；本轮没用过 `update_plan` 就不会有）
       citations        —— **可回溯的引用**（来源/页码/章节/保真原文节选/表格网格/图片路径）
@@ -2901,6 +2904,21 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             except TimeoutError:
                 # 总时限耗尽：**终止性**返回（不查状态、不补 done）—— 收尾那几步
                 # 同样是 IO（写待审队列、结算配额），继续等下去等于没有时限。
+                if not produced:
+                    from src.agents import fallback
+
+                    partial = fallback.recorded_partial(context, "run_timeout")
+                    if partial:
+                        if budget.add(partial):
+                            produced.append(partial)
+                            yield _record({"event": "token", "data": partial})
+                        verdict = fallback.decide(context, exit_reason="run_timeout", answer=partial)
+                        yield _record(_sse_json("task_outcome", {
+                            "outcome": verdict.outcome,
+                            "reason": verdict.reason,
+                            "accomplished": list(verdict.accomplished),
+                            "unfinished": list(verdict.unfinished),
+                        }))
                 yield _record(_timeout_event(req_kind, deadline, produced))
                 return
             if kind == "plan":
@@ -2934,6 +2952,8 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                     metrics.observe("llm_first_token_seconds",
                                     arrived - started,
                                     kind=req_kind, mode="stream")
+                    if report_delivery_mode:
+                        yield _record({"event": "delivery_mode", "data": "stream"})
                 elif last_chunk_at and call == last_call:
                     # 第二个及以后的 chunk：记"距上一个 chunk 到达多久"。
                     # 口径同 OpenTelemetry 的 `gen_ai.client.inference.
@@ -3016,11 +3036,17 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             # 整段返回（`on_text` 为 None 的路径 / 模型一个 token 都没流式发出）：
             # 它的"首字节"就是**整段生成耗时**，与流式差一个数量级。两者混进同一个
             # 分布会让 P95 变成一个没有含义的中间值，所以用 mode 标签分开看。
-            metrics.observe("llm_first_token_seconds",
-                            time.perf_counter() - started,
-                            kind=req_kind, mode="buffered")
-            produced.append(text)
-            yield _record({"event": "token", "data": text})
+            if budget.add(text):
+                metrics.observe("llm_first_token_seconds",
+                                time.perf_counter() - started,
+                                kind=req_kind, mode="buffered")
+                if report_delivery_mode:
+                    yield _record({"event": "delivery_mode", "data": "buffered"})
+                produced.append(text)
+                yield _record({"event": "token", "data": text})
+            else:
+                metrics.inc("llm_budget_exceeded_total")
+                yield _record(_sse_json("budget_exceeded", {"used": budget.used, "limit": budget.limit}))
 
         # ---- agent 链路的运行指标 ----
         agent_stats = context.stats.as_dict()
@@ -3077,6 +3103,8 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             yield _record(_sse_json("task_outcome", {
                 "outcome": outcome_kind,
                 "reason": (verdict.reason if verdict is not None else "") or "",
+                **({"message": "本轮必要内容超出模型上下文窗口。请缩短输入，或把原始数据放入工作区按需查询。"}
+                   if verdict is not None and verdict.reason == "context_window" else {}),
                 # 两份清单**成对**给：只有 unfinished 时，前端没法回答"那前面几步算不算数"。
                 # 新增字段是向后兼容的（老客户端忽略未知键），所以不需要版本号。
                 "accomplished": list(verdict.accomplished) if verdict is not None else [],
@@ -3092,6 +3120,14 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             yield _record(_sse_json("trace", trace))
 
         if awaiting_review:
+            review_execution = {
+                "goal": str(getattr(context, "goal", "") or "")[:1200],
+                "trace": trace,
+                "reason": verdict.reason if verdict is not None else "",
+                "accomplished": list(verdict.accomplished) if verdict is not None else [],
+                "unfinished": list(verdict.unfinished) if verdict is not None else [],
+                "history_reference": getattr(context, "step_history_ref", ""),
+            }
             item = {
                 "thread_id": session_id,
                 "draft": draft,
@@ -3101,6 +3137,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                 # 评审结论不再进这个字段（它属于"对内容的建议"，现在只交给模型自己看）。
                 "feedback": "",
                 "tenant": tenant or "",
+                "execution": review_execution,
             }
             # 落队列 + 异步通知：即使此刻没有客户端在线，待审内容也不会"消失"。
             # ⚠️ 挪到工作线程：`add` 是一次 **PG 写**，而 PG 这条路径只有
@@ -3414,7 +3451,7 @@ def _release_idem_gate(gate: _IdemGate, tenant: str) -> None:
 # ---------------------------------------------------------------------------
 def _sse(turn, req_kind: str, *, tenant: str, subject: str = "",
          thread_id: str, budget=None, idem_key: str = "", idem_fp: str = "",
-         reserved=None, run_id: str = "") -> EventSourceResponse:
+         reserved=None, run_id: str = "", report_delivery_mode: bool = False) -> EventSourceResponse:
     """构造 SSE 响应：断连信号成对接线 + 配额预占（结算交给生成器）。
 
     为什么必须成对构造（而不是各端点自己拼）
@@ -3479,7 +3516,8 @@ def _sse(turn, req_kind: str, *, tenant: str, subject: str = "",
                     thread_id=thread_id, budget=budget, disconnect=signal,
                     reserved=reserved,
                     timeout=config.REQUEST_TIMEOUT_SECONDS,
-                    idem_key=idem_key, idem_fp=idem_fp, run_id=run_id),
+                    idem_key=idem_key, idem_fp=idem_fp, run_id=run_id,
+                    report_delivery_mode=report_delivery_mode),
         client_close_handler_callable=signal.mark_closed,
         # 心跳帧（SSE 注释行）：首 token 之前那段静默期靠它保住连接。
         # **显式传**而不是吃库的默认值 —— 见 `config.SSE_PING_SECONDS` 的说明：
@@ -4285,6 +4323,7 @@ def chat_v1(req: ChatReq, request: Request,
     return _sse(incoming, "chat", tenant=tenant, subject=ident.user,
                 thread_id=req.thread_id, budget=budget,
                 idem_key=gate.key, idem_fp=gate.fp,
+                report_delivery_mode=request.headers.get("X-Report-Delivery-Mode") == "1",
                 # 每次运行一个编号：`/stop` 靠它精确命中"正在跑的这一次"，
                 # 而不是"这个会话现在还开不开着"。理由见 run_control 模块 docstring。
                 run_id=uuid.uuid4().hex)
@@ -4583,7 +4622,7 @@ async def session_message_v1(thread_id: str, req: SessionMessageReq, request: Re
     # 延迟导入：`src.agents.*` 依赖官方 SDK，没装 SDK 的环境连图都建不起来，
     # 不能出现在模块级 import 里（与其它 agent 相关导入同一条纪律）。
     from src.agents import session as agent_session
-    from src.agents import supplements
+    from src.agents import chat_data, supplements
 
     session = agent_session.session_for(thread_id)
     if session is None:
@@ -4603,8 +4642,9 @@ async def session_message_v1(thread_id: str, req: SessionMessageReq, request: Re
     if gate.response is not None:
         return gate.response
 
-    line = f"{supplements.PREFIX}{text}"
     try:
+        text = await chat_data.externalize(text, session=session, tenant=ident.tenant, owner=ident.user)
+        line = f"{supplements.PREFIX}{text}"
         # ⚠️ 这是**异步**方法（官方 Session 协议），必须 await —— 漏掉的话拿到的
         # 是一个从未被 await 的协程，写入不会发生，而接口照样返回 accepted。
         await session.add_items([{"role": "user", "content": line}])

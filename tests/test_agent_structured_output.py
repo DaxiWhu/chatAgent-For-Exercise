@@ -23,13 +23,14 @@ import json
 
 import httpx
 import pytest
+from agents import Agent, ModelSettings, RunConfig, Runner, function_tool, handoff
 from agents.agent_output import AgentOutputSchema
 from agents.models.interface import ModelTracing
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from openai import AsyncOpenAI
 
-from agents import Agent, ModelSettings, RunConfig, Runner
-from src.agents import model as AM
+from src.agents import history_budget, model as AM
+from src.agents.supplements import PREFIX
 from src.agents.types import ResearchDigest
 
 #: 一个合法的结构化产出（``ResearchDigest`` 的最小实例）。
@@ -53,11 +54,13 @@ def _chat_body(content: str) -> dict:
     }
 
 
-def _model_with_capture(mode: str, seen: list[dict]) -> AM.TimedChatCompletionsModel:
+def _model_with_capture(mode: str, seen: list[dict], *, reject_first=False) -> AM.TimedChatCompletionsModel:
     """造一个真模型，只把 HTTP 传输换成内存桩（其余全是官方实现）。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
+        if reject_first and len(seen) == 1:
+            return httpx.Response(400, json={"error": {"message": "maximum context length exceeded"}})
         return httpx.Response(200, json=_chat_body(_DIGEST))
 
     client = AsyncOpenAI(
@@ -87,6 +90,95 @@ def _system_text(body: dict) -> str:
         if message["role"] == "system":
             return message["content"]
     return ""
+
+
+@pytest.mark.parametrize(
+    "overhead", ["tool", "handoff", "schema", "reserve", "max_tokens", "max_completion_tokens"]
+)
+def test_request_budget_reserves_wire_overhead(monkeypatch, overhead):
+    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "1600" if overhead == "schema" else "1000")
+    monkeypatch.setenv("AGENT_OUTPUT_RESERVE_TOKENS", "650" if overhead == "reserve" else "0")
+    monkeypatch.setattr(history_budget, "count_tokens", len)
+
+    @function_tool(description_override="Long tool documentation " * 30)
+    def lookup() -> str:
+        return ""
+
+    old = "old answer " * 45
+    options = dict(
+        system_instructions="SYS",
+        input=[{"role": "assistant", "content": old}, {"role": "user", "content": "current"}],
+        model_settings=ModelSettings(
+            max_tokens=650 if overhead == "max_tokens" else None,
+            extra_args={"max_completion_tokens": 650} if overhead == "max_completion_tokens" else None,
+        ),
+        tools=[lookup] if overhead == "tool" else [],
+        output_schema=AgentOutputSchema(ResearchDigest) if overhead == "schema" else None,
+        handoffs=[handoff(Agent(name="expert"), tool_description_override="Expert " * 100)]
+        if overhead == "handoff" else [],
+        tracing=ModelTracing.DISABLED,
+    )
+
+    seen: list[dict] = []
+    asyncio.run(_model_with_capture("json_schema", seen).get_response(**options))
+    assert [item["content"] for item in seen[0]["messages"]] == ["SYS", "current"]
+    assert seen[0].get("max_tokens") == (650 if overhead == "max_tokens" else None)
+    assert seen[0].get("max_completion_tokens") == (
+        650 if overhead == "max_completion_tokens" else None
+    )
+
+    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "0")
+    asyncio.run(_model_with_capture("json_schema", seen).get_response(**options))
+    assert [item["content"] for item in seen[1]["messages"]] == ["SYS", old, "current"]
+
+
+@pytest.mark.parametrize("optional_history", [False, True])
+def test_provider_overflow_only_retries_a_smaller_request(monkeypatch, optional_history):
+    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "10000")
+    seen = []
+    model = _model_with_capture("json_schema", seen, reject_first=True)
+    current = {"role": "user", "content": "current"}
+    earlier = [{"role": "assistant", "content": "optional history"}] if optional_history else []
+    request = model.get_response("SYS", [*earlier, current], ModelSettings(), [], None, [],
+                                 ModelTracing.DISABLED)
+    if optional_history:
+        asyncio.run(request)
+        assert [item["content"] for item in seen[0]["messages"]] == ["SYS", "optional history", "current"]
+        assert [item["content"] for item in seen[1]["messages"]] == ["SYS", "current"]
+    else:
+        with pytest.raises(history_budget.ContextWindowExceeded):
+            asyncio.run(request)
+        assert len(seen) == 1
+
+
+def test_mandatory_content_over_the_model_window_never_calls_provider(monkeypatch):
+    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "10000")
+    monkeypatch.setenv("AGENT_MODEL_CONTEXT_WINDOW", "100")
+    seen = []
+    with pytest.raises(history_budget.ContextWindowExceeded):
+        _call(_model_with_capture("json_schema", seen), schema=None)
+    assert not seen
+
+
+def test_run_budget_limits_output_and_blocks_before_transport(monkeypatch):
+    from src.agents import budget
+
+    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "0")
+    monkeypatch.setattr(history_budget, "count_tokens", len)
+    seen = []
+    model = _model_with_capture("json_schema", seen)
+    limits = budget.RequestBudget(100, 0)
+    scope = budget.request_budget.set(limits)
+    try:
+        _call(model, schema=None)
+        assert 0 < seen[0]["max_tokens"] < 100
+        limits.spent = 100
+        with pytest.raises(budget.AgentStoppedByBudget):
+            _call(model, schema=None)
+        assert len(seen) == 1
+        assert limits.pending == 0
+    finally:
+        budget.request_budget.reset(scope)
 
 
 # --------------------------------------------------------------------------- #
@@ -252,11 +344,17 @@ def test_rebind_relies_on_official_parameter_order():
         assert params[4] == "output_schema"
 
 
-def test_stream_path_also_downgrades():
+@pytest.mark.parametrize("reject_first", [False, True])
+def test_stream_path_also_downgrades_and_reserves_window_space(monkeypatch, reject_first):
     """流式路径（位置传参）同样要被降档 —— 这是最容易漏的一半。"""
+    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "8000" if reject_first else "6500")
+    monkeypatch.delenv("AGENT_OUTPUT_RESERVE_TOKENS", raising=False)
+    monkeypatch.setattr(history_budget, "count_tokens", len)
 
     def handler(request: httpx.Request) -> httpx.Response:
         capture.append(json.loads(request.content))
+        if reject_first and len(capture) == 1:
+            return httpx.Response(400, json={"error": {"message": "maximum context length exceeded"}})
         events = [
             {
                 "id": "x",
@@ -293,7 +391,12 @@ def test_stream_path_also_downgrades():
         # 前七个按官方流式路径**位置**传，模拟 Runner 的真实调用形态。
         async for _ in m.stream_response(
             "SYS",
-            [{"role": "user", "content": "hi"}],
+            [
+                {"role": "assistant", "content": "old answer " * 50},
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "reflection"},
+                {"role": "user", "content": f"{PREFIX}recent supplement"},
+            ],
             ModelSettings(),
             [],
             AgentOutputSchema(ResearchDigest),
@@ -303,5 +406,9 @@ def test_stream_path_also_downgrades():
             pass
 
     asyncio.run(drain())
-    assert capture[0]["response_format"] == {"type": "json_object"}
-    assert "findings" in _system_text(capture[0])
+    assert len(capture) == (2 if reject_first else 1)
+    assert capture[-1]["response_format"] == {"type": "json_object"}
+    assert "findings" in _system_text(capture[-1])
+    assert [item["content"] for item in capture[-1]["messages"][1:]] == [
+        "hi", "reflection", f"{PREFIX}recent supplement",
+    ]

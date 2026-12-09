@@ -686,6 +686,18 @@ def test_node_exporter_collects_the_textfile_directory(base_cfg):
     )
 
 
+def test_agent_probe_is_opt_in_and_exports_only_to_its_own_metrics_directory(base_cfg):
+    services = base_cfg["services"]
+    probe = services["agent-probe"]
+    assert probe["profiles"] == ["agent-probe"]
+    assert "backups" not in " ".join(probe["volumes"])
+    assert "../../var/agent-probe-metrics:/app/probe-metrics" in probe["volumes"]
+    assert "--prometheus-output /app/probe-metrics/agent-probe.prom" in probe["command"][0]
+    exporter = services["node-exporter"]
+    assert "--collector.textfile.directory=/textfile*" in exporter["command"]
+    assert "../../var/agent-probe-metrics:/textfile-agent-probe:ro" in exporter["volumes"]
+
+
 def test_retention_sweep_is_scheduled_and_safe_by_default():
     """表数据保留清理必须真的有东西在跑，且默认是"拒绝删"的安全态。
 

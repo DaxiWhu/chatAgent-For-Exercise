@@ -191,7 +191,7 @@ def test_a_follow_up_does_not_even_read_the_history(sink, monkeypatch):
 
 
 def test_reading_the_session_failure_only_means_no_hint(monkeypatch):
-    def boom(session_id):
+    async def boom(session_id, *, context_only=False):
         raise RuntimeError("库挂了")
 
     from src.agents import session as session_store
@@ -218,6 +218,32 @@ def test_the_hint_reaches_the_model(monkeypatch, tmp_path):
 
     seen = model.calls[0].input
     assert hint in str(seen), "提示必须进本轮输入，否则等于没做"
+
+
+def test_switch_hint_is_not_saved_or_reused(monkeypatch, tmp_path):
+    from tests._agents_testkit import FakeSession
+
+    hint = "任务切换提示：这是另一件事。"
+    session = FakeSession("case")
+    monkeypatch.setattr(R, "session_for", lambda _: session)
+
+    async def fake_note(session_id, prompt):
+        return hint if prompt == "请写一封周报" else ""
+
+    monkeypatch.setattr(R.taskswitch, "note_for", fake_note)
+
+    async def check():
+        model = ScriptedModel([decide("周报"), decide("已改标题")])
+        await session.add_items([{"role": "system", "content": hint + "旧提示"}])
+        for prompt in ("请写一封周报", "改一下标题"):
+            await run_agent(ENTRY_AGENT, prompt=prompt, session_id="case",
+                            context=make_ctx(tmp_path), model=model)
+        assert hint in str(model.calls[0].input)
+        assert hint not in str(model.calls[1].input)
+        assert [item["content"] for item in await session.get_items()
+                if taskswitch.is_hint(item)] == [hint + "旧提示"]
+
+    asyncio.run(check())
 
 
 def test_a_failing_hint_does_not_break_the_run(monkeypatch, tmp_path):

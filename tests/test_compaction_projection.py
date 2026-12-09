@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -377,6 +378,143 @@ def test_projection_keeps_only_the_latest_memory_snapshot(on, store, short_summa
     blocks = [m for m in view if str(m.get("content", "")).startswith(MARKER)]
     assert len(blocks) == 1, f"留下了 {len(blocks)} 条快照"
     assert "新偏好：用英文" in str(blocks[0]["content"])
+
+
+def test_postgres_reads_the_projected_tail_and_pages_the_original(monkeypatch):
+    import os
+    import uuid
+
+    from agents.extensions.memory import SQLAlchemySession
+    from agents.tool_context import ToolContext
+    from agents.usage import Usage
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from app.migrations import _m14_compaction_boundary, _m15_chat_data
+    from src.agents.compaction_store import SCHEMA_STATEMENTS, PgCompactionStore
+    from src.agents.context import TaskContext
+    from src.agents.tools import read_history
+
+    dsn = os.environ.get("AGENT_CONTEXT_TEST_DSN")
+    if not dsn:
+        pytest.skip("AGENT_CONTEXT_TEST_DSN must identify a disposable PostgreSQL database")
+    import psycopg
+
+    schema = "context_test_" + uuid.uuid4().hex
+    migration_dsn = psycopg.conninfo.make_conninfo(dsn, options=f"-csearch_path={schema}")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        try:
+            async def check():
+                engine = create_async_engine(
+                    dsn.replace("postgresql:", "postgresql+psycopg:", 1),
+                    connect_args={"options": f"-csearch_path={schema}"},
+                )
+                try:
+                    inner = SQLAlchemySession("current", engine=engine, create_tables=True)
+                    other = SQLAlchemySession("other", engine=engine)
+                    memo = _mem_block("current memory")
+                    original = {"role": "user", "content": "original"}
+                    tail = {"role": "user", "content": "tail original"}
+                    await inner.add_items([original, memo, tail])
+                    await other.add_items([{"role": "user", "content": "unrelated"}])
+                    async with engine.begin() as db:
+                        for ddl in SCHEMA_STATEMENTS:
+                            await db.execute(text(ddl))
+                    await asyncio.to_thread(_m14_compaction_boundary, migration_dsn, None)
+                    await asyncio.to_thread(_m14_compaction_boundary, migration_dsn, None)
+                    await asyncio.to_thread(_m15_chat_data, migration_dsn, None)
+                    store = PgCompactionStore(engine)
+                    other_wrapped = C.CompactingSession(other, store)
+                    await other.add_items([{"role": "assistant", "content": "old filler " * 100},
+                                           {"role": "user", "content": "newest"}])
+                    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "1")
+                    context_view = await other_wrapped.get_items()
+                    assert [item["content"] for item in context_view] == ["unrelated", "newest"]
+                    assert len(await other_wrapped.get_transcript()) == 3
+                    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "100000")
+                    await store.record("current", covered_items=2, summary="history digest")
+                    assert (await store.latest_active("current"))["boundary_id"] is not None
+
+                    async def no_full_read(*args, **kwargs):
+                        raise AssertionError("fetched the whole history")
+
+                    monkeypatch.setattr(inner, "get_items", no_full_read)
+                    wrapped = C.CompactingSession(inner, store)
+                    assert await wrapped.save_chat_data("t", "alice", "example", "archived")
+                    assert await wrapped.load_chat_data("t", "alice", "example") == "archived"
+                    assert await wrapped.load_chat_data("t", "bob", "example") is None
+                    assert await wrapped.save_table_scope("t", "alice", None, "first")
+                    assert not await wrapped.save_table_scope("t", "alice", None, "stale")
+                    assert await wrapped.save_table_scope("t", "alice", "first", "updated")
+                    assert await wrapped.load_chat_data("t", "alice", "active-table-scope") == "updated"
+                    assert await wrapped.load_chat_data("t", "bob", "active-table-scope") is None
+                    assert await other_wrapped.load_chat_data("t", "alice", "example") is None
+                    assert (await wrapped.get_items())[1:] == [memo, tail]
+                    assert await wrapped.read_raw_page(1, 1) == (1, [original])
+                    from src.agents import session
+
+                    monkeypatch.setattr(session, "session_for",
+                                        lambda key: wrapped if key == "current" else None)
+                    tool_context = ToolContext(
+                        context=TaskContext(thread_id="current"), usage=Usage(),
+                        tool_name="read_history", tool_call_id="read", tool_arguments="",
+                    )
+                    page = await read_history.on_invoke_tool(tool_context, '{"start":1,"limit":10}')
+                    assert "[历史 1]" in page and "tail original" in page
+                    assert "current memory" not in page and "unrelated" not in page
+                    search = await read_history.on_invoke_tool(tool_context, '{"query":"tail original"}')
+                    assert "[历史 3]" in search and "[历史 1]" not in search
+                    latest = {"role": "assistant", "content": "latest"}
+                    await inner.add_items([latest])
+                    assert (await wrapped.get_items())[1:] == [memo, tail, latest]
+
+                    next_user = {"role": "user", "content": "next question"}
+                    await inner.add_items([next_user])
+                    monkeypatch.setenv("AGENT_HISTORY_COMPACT", "1")
+                    monkeypatch.setattr(C, "_summarize_async", AsyncMock(return_value="summary"))
+                    assert await C.compact_session_history("current", session=wrapped, force=True) == 2
+                    next_record = await store.latest_active("current")
+                    assert next_record["covered_items"] == 4 and next_record["boundary_id"] is not None
+                    assert (await wrapped.get_items())[1:] == [memo, next_user]
+
+                    # Existing records have no saved message ID and must still project correctly.
+                    async with engine.begin() as db:
+                        await db.execute(text("UPDATE agent_history_compactions SET boundary_id = NULL"))
+                    assert (await C.CompactingSession(inner, PgCompactionStore(engine)).get_items())[1:] == [
+                        memo, next_user,
+                    ]
+                    import json
+
+                    from src.agents import chat_data
+                    from src.agents.tools import query_chat_data
+
+                    task = TaskContext(thread_id="current", tenant="t", owner_key="alice")
+                    task.steps.begin("query_asset")
+                    task.steps.finish("query_asset", "订单共 23 笔")
+                    step_ref = await chat_data.save_step_history(wrapped, task, "token_budget")
+                    assert step_ref
+                    for question in ("next", "later"):
+                        await inner.add_items([{"role": "user", "content": question}])
+                        assert await C.compact_session_history("current", session=wrapped, force=True) > 0
+                    query = ToolContext(context=task, usage=Usage(), tool_name="query_chat_data",
+                                        tool_call_id="step", tool_arguments="")
+                    reply = await query_chat_data.on_invoke_tool(
+                        query, json.dumps({"reference": step_ref, "step_number": 1}),
+                    )
+                    assert "query_asset" in reply and "23 笔" in reply
+                    assert await wrapped.load_chat_data("t", "bob", step_ref) is None
+                    await wrapped.clear_session()
+                    assert await store.latest_active("current") is None
+                    assert await wrapped.read_raw_page(1, 8) == (1, [])
+                    assert await wrapped.load_chat_data("t", "alice", "example") is None
+                    assert await wrapped.load_chat_data("t", "alice", step_ref) is None
+                finally:
+                    await engine.dispose()
+
+            asyncio.run(check(), loop_factory=asyncio.SelectorEventLoop)
+        finally:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 def test_projection_without_memory_blocks_is_unchanged(on, store, short_summary):

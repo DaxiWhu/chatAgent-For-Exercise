@@ -1,0 +1,169 @@
+rule_files:
+  - ../alerts.yml
+evaluation_interval: 1m
+tests:
+  - name: separate releases, require samples and match labels before calculating ratios
+    interval: 1m
+    input_series:
+      - series: 'agent_runs_total{release="stable",instance="stable:8000",job="chatagent-stable",agent="frontline_agent",exit_reason="error"}'
+        values: '0+2x65'
+      - series: 'agent_runs_total{release="stable",instance="stable:8000",job="chatagent-stable",agent="frontline_agent",exit_reason="passed"}'
+        values: '0+98x65'
+      - series: 'agent_rework_total{release="stable",instance="stable:8000",job="chatagent-stable"}'
+        values: '0+1x65'
+      - series: 'agent_plan_total{release="stable",instance="stable:8000",job="chatagent-stable",action="revised"}'
+        values: '0+1x65'
+      - series: 'rag_hits_total{release="stable",instance="stable:8000",job="chatagent-stable",via="agent",result="empty"}'
+        values: '0+1x65'
+      - series: 'rag_hits_total{release="stable",instance="stable:8000",job="chatagent-stable",via="agent",result="hit"}'
+        values: '0+99x65'
+      - series: 'online_answer_hallucinated_total{release="stable",instance="stable:8000",job="chatagent-stable"}'
+        values: '0+0x65'
+      - series: 'online_answer_judged_total{release="stable",instance="stable:8000",job="chatagent-stable",verdict="fail"}'
+        values: '0+0x65'
+      - series: 'online_answer_judged_total{release="stable",instance="stable:8000",job="chatagent-stable",verdict="pass"}'
+        values: '0+100x65'
+      - series: 'agent_runs_total{release="canary",instance="canary:8000",job="chatagent-canary",agent="frontline_agent",exit_reason="error"}'
+        values: '0+30x65'
+      - series: 'agent_runs_total{release="canary",instance="canary:8000",job="chatagent-canary",agent="frontline_agent",exit_reason="passed"}'
+        values: '0+70x65'
+      - series: 'agent_rework_total{release="canary",instance="canary:8000",job="chatagent-canary"}'
+        values: '0+80x65'
+      - series: 'agent_plan_total{release="canary",instance="canary:8000",job="chatagent-canary",action="revised"}'
+        values: '0+50x65'
+      - series: 'rag_hits_total{release="canary",instance="canary:8000",job="chatagent-canary",via="agent",result="empty"}'
+        values: '0+60x65'
+      - series: 'rag_hits_total{release="canary",instance="canary:8000",job="chatagent-canary",via="agent",result="hit"}'
+        values: '0+40x65'
+      - series: 'online_answer_hallucinated_total{release="canary",instance="canary:8000",job="chatagent-canary"}'
+        values: '0+10x65'
+      - series: 'online_answer_judged_total{release="canary",instance="canary:8000",job="chatagent-canary",verdict="fail"}'
+        values: '0+10x65'
+      - series: 'online_answer_judged_total{release="canary",instance="canary:8000",job="chatagent-canary",verdict="pass"}'
+        values: '0+90x65'
+      - series: 'agent_runs_total{release="tiny",instance="tiny:8000",job="chatagent-tiny",agent="frontline_agent",exit_reason="error"}'
+        values: '0+0.1x65'
+      - series: 'agent_runs_total{release="tiny",instance="tiny:8000",job="chatagent-tiny",agent="frontline_agent",exit_reason="passed"}'
+        values: '0+0x65'
+      - series: 'agent_rework_total{release="tiny",instance="tiny:8000",job="chatagent-tiny"}'
+        values: '0+0.1x65'
+      - series: 'agent_plan_total{release="tiny",instance="tiny:8000",job="chatagent-tiny",action="revised"}'
+        values: '0+0.1x65'
+      - series: 'rag_hits_total{release="tiny",instance="tiny:8000",job="chatagent-tiny",via="agent",result="empty"}'
+        values: '0+0.1x65'
+      - series: 'rag_hits_total{release="tiny",instance="tiny:8000",job="chatagent-tiny",via="agent",result="hit"}'
+        values: '0+0x65'
+      - series: 'online_answer_hallucinated_total{release="tiny",instance="tiny:8000",job="chatagent-tiny"}'
+        values: '0+0.1x65'
+      - series: 'online_answer_judged_total{release="tiny",instance="tiny:8000",job="chatagent-tiny",verdict="fail"}'
+        values: '0+0.1x65'
+      - series: 'online_answer_judged_total{release="tiny",instance="tiny:8000",job="chatagent-tiny",verdict="pass"}'
+        values: '0+0x65'
+      - series: 'agent_tool_result_total{release="canary",instance="canary:8000",job="chatagent-canary",status="failed",reason="timeout",tool="query_asset"}'
+        values: '0+4x65'
+      - series: 'agent_tool_result_total{release="canary",instance="canary:8000",job="chatagent-canary",status="ok",reason="",tool="query_asset"}'
+        values: '0+1x65'
+      - series: 'agent_tool_result_total{release="canary",instance="canary:8000",job="chatagent-canary",status="ok",reason="",tool="kb_search"}'
+        values: '0+95x65'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="AgentRunFailureRateHigh",alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="AgentRunFailureRateHigh",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentRunFailureRateHigh",alertstate="firing",category="agent",release="canary",severity="warning"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentReworkRateHigh",alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="AgentReworkRateHigh",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentReworkRateHigh",alertstate="firing",category="agent",release="canary",severity="warning",kind="quality"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentPlanChurnHigh",alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="AgentPlanChurnHigh",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentPlanChurnHigh",alertstate="firing",category="agent",release="canary",severity="warning",kind="quality"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentRetrievalEmptyHigh",alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="AgentRetrievalEmptyHigh",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentRetrievalEmptyHigh",alertstate="firing",category="agent",release="canary",severity="warning",kind="quality"}'
+            value: 1
+      - expr: 'ALERTS{alertname="OnlineHallucinationDetected",alertstate="firing"}'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="OnlineHallucinationDetected",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="OnlineHallucinationDetected",alertstate="firing",category="availability",release="canary",severity="warning",kind="quality"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentToolFailureRateHigh",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentToolFailureRateHigh",alertstate="firing",category="agent",release="canary",severity="warning",tool="query_asset"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentSyntheticTaskFailure",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+  - name: synthetic task page recovers when fresh evaluations pass
+    interval: 1m
+    input_series:
+      - series: 'chatagent_probe_passed{scenario="draft",job="node-exporter"}'
+        values: '1x44 3x15'
+      - series: 'chatagent_probe_attempted{scenario="draft",job="node-exporter"}'
+        values: '3x60'
+      - series: 'chatagent_probe_end_timestamp_seconds{scenario="draft",job="node-exporter"}'
+        values: '0x14 900x14 1800x14 2700x15'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="AgentSyntheticTaskFailure",alertstate="firing"}'
+        eval_time: 40m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentSyntheticTaskFailure",alertstate="firing",category="agent",severity="critical",scenario="draft",job="node-exporter"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentSyntheticTaskFailure",alertstate="firing"}'
+        eval_time: 50m
+        exp_samples: []
+  - name: monitoring separates disabled budget, absent samples, and stale probes
+    interval: 1m
+    input_series:
+      - series: 'agent_guard_unset_total{release="stable",instance="stable:8000",switch="token_budget"}'
+        values: '1x65'
+      - series: 'http_requests_total{release="stable",path="/v1/chat",status="200"}'
+        values: '0+100x65'
+      - series: 'chatagent_probe_end_timestamp_seconds{scenario="table",job="node-exporter"}'
+        values: '0x65'
+      - series: 'chatagent_probe_passed{scenario="table",job="node-exporter"}'
+        values: '0x65'
+      - series: 'chatagent_probe_attempted{scenario="table",job="node-exporter"}'
+        values: '3x65'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="AgentRunBudgetDisabled",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentRunBudgetDisabled",alertstate="firing",category="agent",severity="critical",release="stable",instance="stable:8000",switch="token_budget"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentGuardNotArmed",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []
+      - expr: 'ALERTS{alertname="AgentQualitySamplingSilent",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentQualitySamplingSilent",alertstate="firing",category="agent",severity="warning",kind="quality",release="stable"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentSyntheticProbeStale",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentSyntheticProbeStale",alertstate="firing",category="agent",severity="warning",scenario="table",job="node-exporter"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentSyntheticTaskFailure",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples: []

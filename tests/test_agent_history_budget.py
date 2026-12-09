@@ -185,6 +185,15 @@ def test_keeps_the_longest_suffix_that_fits(monkeypatch):
     assert _trim(_cd(items)).input == items[1:], "刚好装得下后两条，却多丢了"
 
 
+def test_required_items_are_budgeted_before_optional_history(monkeypatch):
+    monkeypatch.setenv("AGENT_HISTORY_TOKEN_LIMIT", "100")
+    monkeypatch.setattr(hb, "_item_tokens", lambda item: len(item["content"]))
+    goal = {"role": "user", "content": "g" * 30}
+    recent = {"role": "assistant", "content": "a" * 50}
+    current = {"role": "user", "content": "c" * 30}
+    assert _trim(_cd([goal, recent, current])).input == [goal, current]
+
+
 def test_measurement_stops_at_the_budget_instead_of_scanning_the_whole_history(monkeypatch):
     """编码量必须有上界：越界之后**不再去量**更老的条目，直接丢掉。
 

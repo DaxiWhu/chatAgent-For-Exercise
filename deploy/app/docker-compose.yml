@@ -625,7 +625,7 @@ services:
       # 目录里放的是备份循环每轮重写的 *.prom（见 backup-pg / backup-qdrant）。
       # 为什么绕这一圈：备份容器本身不提供任何可抓取的端点，
       # 而 `BackupLoopFailing` 必须能判定"上次成功是多少秒之前"。
-      - --collector.textfile.directory=/textfile
+      - --collector.textfile.directory=/textfile*
       # 排除 docker 自动塞进来的 bind mount（/etc/hosts、/etc/hostname、/etc/resolv.conf）
       # 与容器内部的 proc/sys/dev —— 它们要么是 overlay（fs 类型已过滤），
       # 要么会让"最小可用比例"被一个假的 99% 满的挂载点拉偏。
@@ -635,6 +635,7 @@ services:
       - /:/host:ro,rslave
       # 只读挂进来给 textfile collector 读 *.prom；备份容器负责写。
       - ../../backups:/textfile:ro
+      - ../../var/agent-probe-metrics:/textfile-agent-probe:ro
     ports:
       # 只绑回环：9100 上是主机全貌（挂载点、网卡、进程数），没有理由对公网开放
       - "127.0.0.1:9100:9100"
@@ -1014,6 +1015,37 @@ services:
     deploy:
       resources:
         limits: { memory: 256m, cpus: "0.25", pids: 64 }
+
+  # Opt-in paid probes. node-exporter reads the existing textfile volume.
+  agent-probe:
+    image: chatagent:${APP_VERSION:-0.2.0}
+    profiles: [agent-probe]
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [monitor]
+    environment:
+      AGENT_LLM_MODEL: ${AGENT_LLM_MODEL:-${LLM_MODEL:-}}
+      AGENT_LLM_API_KEY: ${AGENT_LLM_API_KEY:-${LLM_API_KEY:-}}
+      AGENT_LLM_API_BASE: ${AGENT_LLM_API_BASE:-${LLM_API_BASE:-}}
+      AGENT_STRUCTURED_OUTPUT: ${AGENT_STRUCTURED_OUTPUT:-json_schema}
+      OPENAI_AGENTS_DISABLE_TRACING: "1"
+    volumes:
+      - ../../var/agent-probe:/app/var
+      - ../../var/agent-probe-metrics:/app/probe-metrics
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          started=$$(date +%s)
+          timeout 750 python -m scripts.eval_business --case table --case draft --case refusal \
+            --repeat 3 --yes-spend --output var/agent-probe.json --prometheus-output /app/probe-metrics/agent-probe.prom
+          delay=$$((900 - ($$(date +%s) - started)))
+          if [ "$$delay" -gt 0 ]; then sleep "$$delay"; fi
+        done
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   # ---------------- 入口（权重灰度 + SSE 友好的反代）----------------
   nginx:

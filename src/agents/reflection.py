@@ -843,6 +843,10 @@ def maybe_reflect(context: Any, *, tool: str = "") -> None:
         trigger = _due(counts, state)
     if trigger is None:
         return
+    if (trigger != "delivery" and getattr(context, "plan", None) is not None
+            and not state.fired.get("delivery") and _fired_total(state) >= _max_fires() - 1):
+        observability.counter("agent_reflection_skipped_total", reason="cap", trigger=trigger)
+        return
     state.fired[trigger] = state.fired.get(trigger, 0) + 1
     if trigger in _FORCED:
         state.forced.add(trigger)
@@ -915,6 +919,29 @@ def _delivery_line(context: Any) -> str:
     if len(text) > _MAX_DELIVERY_CHARS:
         text = text[:_MAX_DELIVERY_CHARS] + "…（已截断）"
     return f"即将交付给用户的正文（判断是否符合目标时以它为准）：{text}"
+
+
+def delivery_review_available(context: Any) -> bool:
+    state = _state_of(context)
+    return state is not None and _fired_total(state) < _max_fires()
+
+
+async def final_issue(context: Any, text: str) -> tuple[str, str] | None:
+    """Check direct final answers for planned work before they reach the client."""
+    if not guard_enabled() or getattr(context, "plan", None) is None or not text.strip():
+        return None
+    state = _state_of(context)
+    if state is None or not delivery_review_available(context):
+        observability.counter("agent_reflection_skipped_total", reason="cap", trigger="delivery")
+        return None
+    state.fired["delivery"] = state.fired.get("delivery", 0) + 1
+    evidence = evidence_of(context) + "\n待交付正文：" + text[:_MAX_DELIVERY_CHARS]
+    usage = lambda value: budget.note_bypass(getattr(context, "stats", None), "reflection", value)
+    raw = await asyncio.to_thread(_reflect_sync, evidence, on_usage=usage)
+    finding = _finding_of(raw, "delivery")
+    if finding.problem == "off_track":
+        return "off_track_delivery", "答复与任务目标不一致：" + finding.summary
+    return None
 
 
 def _plan_line(context: Any) -> str:
@@ -1403,7 +1430,8 @@ def _reflect_sync(evidence: str, *, on_usage: Any = None) -> dict | None:
     except Exception:  # noqa: BLE001
         return None
     try:
-        resp = client.chat.completions.create(
+        resp = budget.bypass_request(
+            client,
             model=model,
             messages=[
                 {"role": "system", "content": _REFLECT_PROMPT},

@@ -74,12 +74,16 @@ from .tools import (
     forget,
     get_current_time,
     list_assets,
+    list_data,
+    query_asset,
+    query_chat_data,
+    query_tables,
     read_asset,
+    read_history,
     recall_memory,
     remember,
     save_text_asset,
     update_plan,
-    workspace_tools,
 )
 
 __all__ = ["frontline_agent"]
@@ -199,6 +203,10 @@ frontline_agent = Agent[TaskContext](
         calculate,
         list_assets,
         read_asset,
+        list_data,
+        query_asset,
+        query_chat_data,
+        query_tables,
         # -- 长期记忆：用户定过什么规矩 / 他是谁（跨会话）--
         # 三个都不挂审批：两个只写本项目自己的一张表（撤得回来，标失效），
         # 一个是只读查询。
@@ -209,6 +217,7 @@ frontline_agent = Agent[TaskContext](
         remember,
         forget,
         recall_memory,
+        read_history,
         # -- 交付：把正文交出去（顺带承载"要不要人先过目"这个声明）--
         # ⚠️ 它是"按内容决定要不要人审"的**唯一入口**（图只剩一个打标记的
         # ``request_review`` 节点，跑偏/护栏/低分那几档才走它）：

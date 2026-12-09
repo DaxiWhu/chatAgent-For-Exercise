@@ -54,7 +54,7 @@ from agents import Agent, RunResult, RunResultStreaming
 
 from .context import TaskContext
 from .evaluator import evaluate_draft_tool
-from .tools import deliver, generate_image, kb_search
+from .tools import deliver, generate_image, kb_search, query_chat_data, read_history
 from .types import ImageBrief, ResearchDigest, SlideDeck
 
 __all__ = [
@@ -191,12 +191,13 @@ literary_agent = Agent[TaskContext](
         "- 你只做文学创作。用户中途要的是别的（查资料 / 做 PPT / 插图）时如实说明"
         "自己不做这个，让用户下一轮回前台提 —— **不要硬做**。\n"
         "- 不写技术文档、不做资料检索（那是 researcher 的活）。\n"
+        "- 用户消息包含会话数据编号时，通过 query_chat_data 按需读取用户提供的素材。\n"
         "- 不输出 Markdown 表格、不输出 JSON —— 你交付的是作品本身。"
     ),
     # 作品是交付物 ⇒ 它同样要能自查（评审挂"产出交付物的一方"）。
     # ``deliver`` 也必须在它手上：handoff 之后控制权在这里，交付动作只能由它发起
     # （``frontline`` 那份工具集在换人之后不再生效）。
-    tools=[evaluate_draft_tool, deliver],
+    tools=[evaluate_draft_tool, deliver, query_chat_data, read_history],
     # ★ 前台靠这一句决定"要不要把整段对话交出去"（官方唯一读取方：
     # ``Handoff.default_tool_description``）。写成"能力清单 + 时机"，
     # 不写"我是一个 agent"这类模型已经知道的信息。

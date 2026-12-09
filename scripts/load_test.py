@@ -40,6 +40,13 @@
 
 import argparse
 import asyncio
+import json
+import math
+import re
+from collections import Counter, defaultdict
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from uuid import uuid4
 import sys
 import time
 
@@ -51,9 +58,11 @@ except ImportError:  # pragma: no cover
 # 兼容"python scripts/load_test.py"与"python -m scripts.load_test"两种跑法
 try:
     import scripts.script_auth as script_auth
+    from scripts.eval_business import matches
     from scripts.net import trust_env_for
 except ImportError:  # pragma: no cover
     import script_auth
+    from eval_business import matches
     from net import trust_env_for
 
 
@@ -62,8 +71,7 @@ def _pct(values, p):
     if not values:
         return 0.0
     s = sorted(values)
-    k = max(0, min(len(s) - 1, int(round((p / 100.0) * len(s) + 0.5)) - 1))
-    return s[k]
+    return s[max(0, math.ceil(p / 100 * len(s)) - 1)]
 
 
 async def _fetch_metrics(client, base, headers) -> dict:
@@ -95,40 +103,94 @@ async def _hit_health(client, base, headers):
     t0 = time.perf_counter()
     try:
         r = await client.get(base + "/health/live", timeout=15, headers=headers or None)
-        return (r.status_code < 500, time.perf_counter() - t0, r.status_code)
+        return (200 <= r.status_code < 300, time.perf_counter() - t0, r.status_code)
     except Exception:  # noqa: BLE001
         return (False, time.perf_counter() - t0, 0)
 
 
-async def _hit_chat(client, base, headers, thread_id, disconnect_after=None):
-    """打一次 /v1/chat，读完 SSE 或按需提前断开。
+@dataclass
+class ChatResult:
+    status: str
+    seconds: float
+    first_text: float | None
+    chunks: int
+    mode: str
 
-    返回 (ok, 耗时, 收到的 token 数, 是否主动断开, 是否被限流)。
 
-    提前 return 会让 `async with stream(...)` 退出并关闭连接 —— 这正是
-    "用户关掉页面"在传输层的表现，服务端应当据此停止生成。
-    """
-    payload = {"thread_id": thread_id, "message": "请用一句话介绍你自己"}
-    tokens = 0
-    t0 = time.perf_counter()
+async def _hit_chat(client, base, headers, thread_id, disconnect_after=None, turn=None):
+    """Measure client-visible text and require a complete SSE terminal frame."""
+    turn = turn or {"message": "请用一句话介绍你自己"}
+    payload = {"thread_id": thread_id, "message": turn["message"]}
+    started = time.perf_counter()
+    first = None
+    chunks = 0
+    mode = "unknown"
+    parts = []
+
+    def result(status):
+        return ChatResult(status, time.perf_counter() - started, first, chunks, mode)
+
     try:
-        async with client.stream("POST", base + "/v1/chat", json=payload,
-                                 headers=headers, timeout=120) as r:
-            if r.status_code == 429:
-                return (False, time.perf_counter() - t0, 0, False, True)
-            if r.status_code != 200:
-                return (False, time.perf_counter() - t0, 0, False, False)
-            event = None
-            async for line in r.aiter_lines():
+        async with asyncio.timeout(120), client.stream(
+            "POST", base + "/v1/chat", json=payload,
+            headers={**headers, "X-Report-Delivery-Mode": "1"}, timeout=120,
+        ) as response:
+            if response.status_code != 200:
+                return result(f"http_{response.status_code}")
+            event = ""
+            data = []
+            failure = ""
+            terminal = None
+            async for line in response.aiter_lines():
                 if line.startswith("event:"):
-                    event = line[6:].strip()
-                elif line.startswith("data:") and event == "token":
-                    tokens += 1
-                    if disconnect_after and tokens >= disconnect_after:
-                        return (True, time.perf_counter() - t0, tokens, True, False)
-        return (True, time.perf_counter() - t0, tokens, False, False)
-    except Exception:  # noqa: BLE001
-        return (False, time.perf_counter() - t0, tokens, False, False)
+                    event = line[6:].lstrip(" ")
+                elif line.startswith("data:"):
+                    value = line[5:]
+                    data.append(value.removeprefix(" "))
+                elif line == "":
+                    body = "\n".join(data)
+                    if event == "token" and body:
+                        chunks += 1
+                        parts.append(body)
+                        if first is None and body.strip():
+                            first = time.perf_counter() - started
+                        if disconnect_after and chunks >= disconnect_after:
+                            return result("disconnected")
+                    elif event == "delivery_mode" and body in {"stream", "buffered"}:
+                        mode = body
+                    elif event in {"timeout", "error", "need_review", "stopped",
+                                   "budget_exceeded", "guardrail_blocked"}:
+                        failure = failure or event
+                    elif event == "task_outcome":
+                        outcome = json.loads(body)["outcome"]
+                        if outcome in {"partial", "manual", "failed"}:
+                            failure = failure or outcome
+                        elif outcome != "delivered":
+                            failure = failure or "unknown_outcome"
+                    elif event == "done":
+                        if failure:
+                            terminal = result(failure)
+                        elif first is None:
+                            terminal = result("empty")
+                        else:
+                            answer = "".join(parts).strip()
+                            if "expected_json" in turn:
+                                accepted = matches(answer, turn["expected_json"])
+                                terminal = result("verified" if accepted else "wrong_answer")
+                            elif "expected" in turn:
+                                accepted = re.fullmatch(turn["expected"], answer)
+                                terminal = result("verified" if accepted else "wrong_answer")
+                            else:
+                                terminal = result("delivered")
+                    event, data = "", []
+            # Read through EOF so server settlement is not interrupted by the load client.
+            return result(failure) if failure else terminal or result("missing_terminal")
+    except (TimeoutError, httpx.TimeoutException):
+        return result("client_timeout")
+    except httpx.HTTPError:
+        return result("transport_error")
+    except (ValueError, KeyError, TypeError):
+        return result("invalid_event")
 
 
 def _resolve_headers(base: str, args) -> dict:
@@ -154,6 +216,9 @@ async def run(args) -> int:
     base = args.target.rstrip("/")
     headers = _resolve_headers(base, args)
     latencies, failures, rate_limited, total_tokens, disconnects = [], 0, 0, 0, 0
+    run_id = uuid4().hex
+    tasks = []
+    scenarios = getattr(args, "scenarios", None) or {"chat": [None]}
 
     limits = httpx.Limits(max_connections=args.concurrency * 2,
                           max_keepalive_connections=args.concurrency)
@@ -187,9 +252,24 @@ async def run(args) -> int:
                         limited = code == 429
                         tokens, disc = 0, False
                     else:
-                        ok, dt, tokens, disc, limited = await _hit_chat(
-                            client, base, headers, f"load-{idx}-{n}",
-                            disconnect_after=args.disconnect_after)
+                        name = list(scenarios)[(n - 1) % len(scenarios)]
+                        task_start = time.perf_counter()
+                        turns = []
+                        for turn in scenarios[name]:
+                            row = await _hit_chat(
+                                client, base, headers, f"load-{run_id}-{n}",
+                                disconnect_after=args.disconnect_after, turn=turn)
+                            turns.append(row)
+                            if row.status not in {"delivered", "verified"}:
+                                break
+                        status = turns[-1].status
+                        ok = status in {"delivered", "verified", "disconnected"}
+                        limited = status == "http_429"
+                        disc = status == "disconnected"
+                        tokens = sum(row.chunks for row in turns)
+                        dt = time.perf_counter() - task_start
+                        tasks.append({"scenario": name, "attempt": n, "status": status,
+                                      "seconds": dt, "turns": [asdict(row) for row in turns]})
                 async with lock:
                     latencies.append(dt)
                     if limited:
@@ -217,8 +297,34 @@ async def run(args) -> int:
           f"P99={_pct(latencies, 99) * 1000:.0f}ms  "
           f"max={max(latencies) * 1000:.0f}ms" if latencies else "延迟: 无数据")
     if args.endpoint == "chat":
-        print(f"Token     : 合计收到 {total_tokens} 个 token 事件"
-              f"（均 {total_tokens / max(1, done):.1f}/请求）")
+        counts = Counter(task["status"] for task in tasks)
+        requests = sum(len(task["turns"]) for task in tasks)
+        print(f"HTTP 请求 : {requests}，{requests / wall:.2f} 请求/s")
+        print(f"任务结局  : {dict(counts)}")
+        if getattr(args, "scenarios", None):
+            print(f"正确交付  : {counts['verified']}/{done}，{counts['verified'] / wall:.2f} 任务/s")
+        print(f"正文分块  : 共 {total_tokens} 个 SSE 事件")
+        by_mode = defaultdict(list)
+        for task in tasks:
+            for row in task["turns"]:
+                by_mode[task["scenario"], row["mode"]].append(row)
+        for (name, mode), rows in sorted(by_mode.items()):
+            first = [row["first_text"] for row in rows if row["first_text"] is not None]
+            complete = [row["seconds"] for row in rows
+                        if row["status"] in {"verified", "delivered", "wrong_answer"}]
+            for label, values in (("首段正文", first), ("完整响应", complete)):
+                dist = "/".join(f"{_pct(values, p) * 1000:.0f}" for p in (50, 95, 99))
+                print(f"{name}/{mode} {label} {len(values)}/{len(rows)}，P50/P95/P99 ms "
+                      f"{dist if values else '无样本'}")
+        first_within_five = sum(row["first_text"] is not None and row["first_text"] <= 5
+                                for rows in by_mode.values() for row in rows)
+        print(f"5 秒内可见正文（含无正文请求）: {first_within_five}/{requests}")
+        if getattr(args, "output", None):
+            args.output.write_text(json.dumps({
+                "requests": requests, "seconds": wall,
+                "concurrency": args.concurrency, "statuses": dict(counts),
+                "tasks": sorted(tasks, key=lambda task: task["attempt"]),
+            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if rate_limited:
         print()
@@ -226,7 +332,7 @@ async def run(args) -> int:
         print("   压测请先 `RATE_LIMIT_ENABLED=0 python -m app.serve` 再跑。")
 
     # ---- 断连止损的服务端证据 ----
-    exit_code = 0 if (failures == 0) else 1
+    exit_code = 0 if failures == 0 and (args.endpoint != "chat" or not rate_limited) else 1
     if args.endpoint == "chat" and args.disconnect_after and before and after:
         d_disc = after.get("client_disconnected_total", 0) - before.get("client_disconnected_total", 0)
         d_tok = after.get("llm_tokens_total", 0) - before.get("llm_tokens_total", 0)
@@ -261,7 +367,29 @@ def main(argv=None) -> int:
                    help="chat 场景：收到 N 个 token 后主动断开，用于验证止损")
     p.add_argument("--yes-spend", action="store_true",
                    help="打 chat 端点必须带此确认（会真的调用模型并产生费用）")
+    p.add_argument("--scenarios", type=Path, help="JSON 对象，场景名对应若干轮 message/expected")
+    p.add_argument("--output", type=Path, help="保存每次聊天尝试和原始计时")
     args = p.parse_args(argv)
+    if args.scenarios:
+        if args.endpoint != "chat" or args.disconnect_after:
+            p.error("--scenarios 仅用于完整聊天压测")
+        try:
+            args.scenarios = json.loads(args.scenarios.read_text(encoding="utf-8"))
+            if not isinstance(args.scenarios, dict) or not args.scenarios:
+                raise ValueError("至少提供一个命名场景")
+            for turns in args.scenarios.values():
+                if not isinstance(turns, list) or not turns:
+                    raise ValueError("每个场景至少一轮")
+                for turn in turns:
+                    if not isinstance(turn["message"], str) or not turn["message"].strip():
+                        raise ValueError("message 不能为空")
+                    if "expected_json" in turn:
+                        if not isinstance(turn["expected_json"], dict):
+                            raise ValueError("expected_json 应为对象")
+                    else:
+                        re.compile(turn["expected"])
+        except (OSError, ValueError, TypeError, KeyError, re.error) as exc:
+            p.error(f"场景文件无效：{exc}")
 
     if args.endpoint == "chat" and not args.yes_spend:
         raise SystemExit(

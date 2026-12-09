@@ -1456,6 +1456,21 @@ docker compose --env-file .env -f deploy/app/docker-compose.yml logs --tail=200 
 
 ---
 
+#### Agent 业务探测、质量采样与预算
+
+先按通知中的发布版本、场景或工具定位。固定业务探测运行独立的文件和会话，排查线上影响时，同时查看真实请求的结果和服务 SLO。[启用和验收说明](../REVIEW_agent_alerting.md)
+
+| 告警 | 接收人 | 首要处置与恢复确认 |
+| --- | --- | --- |
+| `AgentToolFailureRateHigh` | 值班 | 按发布时间和工具过滤，先按失败原因区分参数、超时和执行异常。修复后确认相同工具的成功率回升。 |
+| `AgentRunBudgetDisabled` | 值班 | 检查报警实例的运行 Token 预算配置。修正并重启后确认预算停止测试可通过，启动标记消失。 |
+| `AgentRunUsageMissing` | 值班 | 抽查网关的流式和非流式用量回执。恢复后确认回执可用，并与一次实际请求的计量对齐。 |
+| `AgentRunBudgetStopsFrequent` | 成本摘要 | 看预算停止是否集中于一个发布或任务，先查上下文膨胀和重复调用，复测同一输入的实际用量。 |
+| `AgentQualitySampleUnjudgeable` | 质量摘要 | 检查可判范围和样本构成。补能验证的样本或证据后，复核可判覆盖率回升。 |
+| `AgentQualitySamplingSilent` | 质量摘要 | 先确认聊天有正文，再核对抽样开关和抓取。恢复后确认可判、不可判和采样错误都有各自口径。 |
+| `AgentSyntheticTaskFailure` | 值班 | 打开最近一批 `var/agent-probe/agent-probe.json`，核查实际结果和工具轨迹。修复后确认新的一批任务通过。 |
+| `AgentSyntheticProbeStale` | 值班 | 检查探测进程日志、模型连接、输出目录权限和 node-exporter 抓取。确认时间戳推进并获得一批新结果。 |
+
 ## 四、日常巡检（不需要告警也要做）
 
 ### 4.1 备份巡检（最容易被遗忘的一项）

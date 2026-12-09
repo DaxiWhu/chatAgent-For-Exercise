@@ -41,7 +41,7 @@ from agents import RunHooks
 
 from . import reflection
 from .context import AgentStats, TaskContext
-from .steps import StepLog, calls_from_response, steps_enabled
+from .steps import StepLog, active_plan_step, calls_from_response, plan_step_key, steps_enabled
 
 __all__ = ["AgentRunHooks", "AGENT_HOOKS", "stats_of", "steps_of"]
 
@@ -188,7 +188,8 @@ class AgentRunHooks(RunHooks[TaskContext]):
             stats.tool_calls += 1
         log = steps_of(context)
         if log is not None:
-            log.begin(getattr(tool, "name", "") or "")
+            inner = getattr(context, "context", None)
+            log.begin(getattr(tool, "name", "") or "", plan_step_key(active_plan_step(inner)))
 
     async def on_tool_end(self, context, agent, tool, result) -> None:
         """本地工具执行结束。

@@ -55,7 +55,7 @@ class _FakeTurn:
                            exit_reason="passed")
 
 
-def _run(monkeypatch, chunks, kind="chat"):
+def _run(monkeypatch, chunks, kind="chat", **kwargs):
     """把替身运行装进 `app.main`，收完整个流，返回事件类型列表。"""
     import app.main as M
 
@@ -63,9 +63,16 @@ def _run(monkeypatch, chunks, kind="chat"):
 
     async def collect():
         return [ev async for ev in M._stream_run(
-            M.TurnRequest(prompt="hi", thread_id="tpot"), kind)]
+            M.TurnRequest(prompt="hi", thread_id="tpot"), kind, **kwargs)]
 
     return asyncio.run(collect())
+
+
+def test_opt_in_delivery_mode_precedes_body(monkeypatch):
+    events = _run(monkeypatch, [("hello", "item", 0)], report_delivery_mode=True)
+    assert [(event["event"], event.get("data")) for event in events[:2]] == [
+        ("delivery_mode", "stream"), ("token", "hello"),
+    ]
 
 
 def _stats(name="llm_inter_chunk_seconds", **labels):

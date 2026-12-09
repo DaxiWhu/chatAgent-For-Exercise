@@ -255,6 +255,22 @@ class TaskContext:
     水位必须在**run 开始时**定格一次（见 ``runner.run_agent``）。
     """
 
+    chat_data: dict[str, str] = field(default_factory=dict)
+    chat_references: dict[str, str] = field(default_factory=dict)
+    data_result_tokens: int = 0
+    data_results: set[str] = field(default_factory=set)
+    data_payloads: dict[str, str] = field(default_factory=dict)
+    seen_data_payloads: set[str] = field(default_factory=set)
+    queried_sources: set[str] = field(default_factory=set)
+    required_table_quarter: int | None = None
+    written_text_assets: set[Path] = field(default_factory=set)
+    scoped_totals: set[str] = field(default_factory=set)
+    required_table_sources: set[str] = field(default_factory=set)
+    table_scope_note: str = ""
+    table_scope_question: str = ""
+    turn_context_notes: list[str] = field(default_factory=list)
+    step_history_ref: str = ""
+
     docs_dir: str = ""
     """语料根目录。出口护栏的第 2 层判据（来源文件是否存在）要用。"""
 

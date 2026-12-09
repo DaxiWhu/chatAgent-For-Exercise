@@ -53,12 +53,15 @@ CAPABILITIES: dict[str, tuple[str, ...]] = {
     # 用同一条权限做两件风险不同的事。
     "read_file": ("fs.read:workspace",),
     "query_asset": ("fs.read:workspace",),
+    "query_chat_data": ("history.read:current",),
+    "query_tables": ("fs.read:workspace",),
     "list_data": ("fs.read:workspace",),
     "write_file": ("fs.write:workspace",),
     "kb_search": ("kb.read:tenant",),
     "remember": ("memory.write:tenant",),
     "forget": ("memory.delete:tenant",),
     "recall_memory": ("memory.read:tenant",),
+    "read_history": ("history.read:current",),
     "deliver": ("output.deliver",),
     # 计划只写在本次运行的 TaskContext 里，不落盘、不外发 —— 所以是 write 而不是
     # external。为什么不给更细的读能力：只有自己写、自己读，拆开没有收益。
@@ -73,6 +76,7 @@ CAPABILITIES: dict[str, tuple[str, ...]] = {
 #   spawn    起外部进程（MCP 专用，本地工具不该出现）
 _RISK_BY_PREFIX = (
     ("fs.read:", "read"),
+    ("history.read:", "read"),
     ("fs.write:", "write"),
     ("kb.read:", "read"),
     ("memory.read:", "read"),

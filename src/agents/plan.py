@@ -110,6 +110,7 @@ class Step:
     expect: str
     status: str = "pending"
     result: str = ""
+    evidence_actions: list[int] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -118,6 +119,7 @@ class Step:
             "expect": self.expect,
             "status": self.status,
             "result": self.result,
+            **({"evidence_actions": list(self.evidence_actions)} if self.evidence_actions else {}),
         }
 
     def line(self) -> str:
@@ -227,6 +229,7 @@ def build(raw_steps: list[PlanStepInput] | list[dict]) -> Plan:
             "too_many",
         )
     steps: list[Step] = []
+    titles: set[str] = set()
     for index, item in enumerate(items, start=1):
         if isinstance(item, dict):
             title, expect = item.get("title", ""), item.get("expect", "")
@@ -239,6 +242,10 @@ def build(raw_steps: list[PlanStepInput] | list[dict]) -> Plan:
                 "请写成一句能独立看懂的话，例如「按 README 的接口约定实现 /v1/agent 的 plan 事件」。",
                 "title",
             )
+        title_key = _key(title)
+        if title_key in titles:
+            raise PlanRejected(f"新计划里有两步都叫「{title}」，请分别写清各步的目标。", "duplicate_title")
+        titles.add(title_key)
         steps.append(Step(
             id=str(index),
             title=title,
@@ -315,6 +322,7 @@ def revise(existing: Plan, raw_steps: list[PlanStepInput] | list[dict]) -> Plan:
             )
         new.status = old.status
         new.result = old.result
+        new.evidence_actions = list(old.evidence_actions)
         carried.append(new)
 
     positions = [order[id(step)] for step in carried]
@@ -396,6 +404,8 @@ def mark(
 
     step.status = state
     step.result = text
+    if state != "done":
+        step.evidence_actions.clear()
     plan.revision += 1
     return step
 
@@ -444,6 +454,8 @@ def restore(payload: Any) -> Plan | None:
             expect=_clean(item.get("expect", "")),
             status=status if status in STATES else "pending",
             result=_clean(item.get("result", "")),
+            evidence_actions=[seq for seq in (item.get("evidence_actions") or [])
+                              if isinstance(seq, int) and seq > 0],
         ))
     if not steps:
         return None

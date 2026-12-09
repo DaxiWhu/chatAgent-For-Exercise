@@ -37,8 +37,12 @@ import json
 import re
 import sqlite3
 import time
+from functools import lru_cache
+from itertools import islice
 from typing import Any, Sequence
+from zipfile import BadZipFile, ZipFile
 
+from .. import observability
 from .steps import ToolContractError
 
 __all__ = ["OPS", "QueryError", "describe", "run", "xlsx_to_text"]
@@ -50,8 +54,7 @@ OPS = ("describe", "head", "slice", "stats", "group", "filter", "grep", "sql")
 #: 允许的聚合方式。
 AGGS = ("count", "sum", "mean", "min", "max")
 
-#: 解析进内存的行数上限。超过就拒绝并要求先切片 —— 这里的目标是"别进上下文"，
-#: 而不是"把一个大文件扛进进程"。
+#: 查询的表格行数上限。多探测一行以区分完整数据和截断预览。
 MAX_ROWS = 50_000
 
 #: 返回给模型的字符上限。比工具层的全局截断（8000）更紧：一张表超过这个长度，
@@ -60,6 +63,7 @@ MAX_OUT = 6000
 
 #: 一个文件最多读多少字节（8 MB）。再大的先切片/过滤，别整份拉进内存。
 MAX_FILE_BYTES = 8 * 1024 * 1024
+_MAX_XLSX_EXPANDED_BYTES = 64 * 1024 * 1024
 
 _MAX_PATTERN = 200
 
@@ -79,7 +83,7 @@ class QueryError(ToolContractError):
 # --------------------------------------------------------------------------- #
 # 读入：三种形态归一成"一组行"
 # --------------------------------------------------------------------------- #
-def _load(text: str) -> tuple[str, list[dict[str, str]]]:
+def _load(text: str, deadline: float | None = None) -> tuple[str, list[dict[str, str]]]:
     """把正文归一成 ``(kind, rows)``；``rows`` 是"列名 → 单元格文本"的有序字典。
 
     顺序必须保留：表格的列顺序是给人看的，按字母排序会让"第一列是名称"变成
@@ -87,7 +91,7 @@ def _load(text: str) -> tuple[str, list[dict[str, str]]]:
     """
     stripped = text.lstrip()
     if stripped[:1] in "[{":
-        parsed = _load_json(stripped)
+        parsed = _load_json(stripped, deadline)
         if parsed is not None:
             return "json", parsed
     parsed_csv = _load_csv(text)
@@ -96,59 +100,105 @@ def _load(text: str) -> tuple[str, list[dict[str, str]]]:
     return "text", [{"line": line} for line in text.splitlines()]
 
 
-def _load_json(text: str) -> list[dict[str, str]] | None:
+def _load_json(text: str, deadline: float | None) -> list[dict[str, str]] | None:
+    """Decode one record at a time, retaining only the row-cap prefix."""
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"[ \t\r\n]*")
+
+    def skip(index):
+        return whitespace.match(text, index).end()
+
+    def array(index):
+        rows = []
+        kind = ""
+        index = skip(index + 1)
+        if text[index:index + 1] == "]":
+            return rows, index + 1
+        while True:
+            if deadline is not None:
+                _check_sql_time(deadline)
+            item, end = decoder.raw_decode(text, index)
+            row_kind = "object" if isinstance(item, dict) else "mixed" if isinstance(item, list) else "value"
+            kind = row_kind if not kind or kind == row_kind else "mixed"
+            if len(rows) <= MAX_ROWS and kind != "mixed":
+                rows.append(
+                    {str(key): _cell(value) for key, value in item.items()}
+                    if row_kind == "object" else {"value": _cell(item)}
+                )
+            index = skip(end)
+            delimiter = text[index:index + 1]
+            if delimiter == "]":
+                return (None if kind == "mixed" else rows), index + 1
+            if delimiter != ",":
+                raise ValueError("invalid JSON array")
+            index = skip(index + 1)
+
+    wrappers = ("rows", "data", "items", "records", "results")
     try:
-        data = json.loads(text)
+        if text.startswith("["):
+            rows, end = array(0)
+            return rows if skip(end) == len(text) else None
+
+        fields = {}
+        wrapped = {}
+        index = skip(1)
+        if text[index:index + 1] == "}":
+            return [{}] if skip(index + 1) == len(text) else None
+        while True:
+            key, end = decoder.raw_decode(text, index)
+            index = skip(end)
+            if not isinstance(key, str) or text[index:index + 1] != ":":
+                return None
+            index = skip(index + 1)
+            if key in wrappers and text[index:index + 1] == "[":
+                wrapped[key], end = array(index)
+            else:
+                wrapped.pop(key, None)
+                fields[key], end = decoder.raw_decode(text, index)
+            index = skip(end)
+            delimiter = text[index:index + 1]
+            if delimiter == "}":
+                if skip(index + 1) != len(text):
+                    return None
+                for name in wrappers:
+                    if name in wrapped:
+                        return wrapped[name]
+                return [{key: _cell(value) for key, value in fields.items()}]
+            if delimiter != ",":
+                return None
+            index = skip(index + 1)
     except (ValueError, RecursionError):
         return None
-    rows: Any = data
-    if isinstance(data, dict):
-        # ``{"rows": [...]}`` / ``{"data": [...]}`` / ``{"items": [...]}`` 是最常见的三种
-        for key in ("rows", "data", "items", "records", "results"):
-            if isinstance(data.get(key), list):
-                rows = data[key]
-                break
-        else:
-            rows = [data]
-    if not isinstance(rows, list):
-        return None
-    if not rows:
-        return []
-    if all(isinstance(item, dict) for item in rows):
-        out: list[dict[str, str]] = []
-        for item in rows[:MAX_ROWS]:
-            out.append({str(k): _cell(v) for k, v in item.items()})
-        return out
-    if all(not isinstance(item, (dict, list)) for item in rows):
-        return [{"value": _cell(item)} for item in rows[:MAX_ROWS]]
-    return None
 
 
-def _load_csv(text: str) -> list[dict[str, str]] | None:
+def _load_csv(text: str, *, excel: bool = False,
+              tabular: bool = False) -> list[dict[str, str]] | None:
     """识别 CSV/TSV：第一行必须像表头（没有空列名、列数固定）。"""
-    sample = text[:4096]
-    try:
-        dialect = csv.Sniffer().sniff(sample, delimiters=",\t;|")
-    except csv.Error:
-        dialect = csv.excel
+    text = text.removeprefix("\ufeff")
+    dialect = csv.excel
+    if not excel:
+        try:
+            dialect = csv.Sniffer().sniff(text[:4096], delimiters=",\t;|")
+        except csv.Error:
+            pass
     try:
         reader = csv.reader(io.StringIO(text), dialect)
-        buffer = list(reader)
+        buffer = list(islice(reader, MAX_ROWS + 2))
     except csv.Error:
         return None
-    if len(buffer) < 2:
+    if not buffer or (len(buffer) < 2 and not (excel or tabular)):
         return None
     header = [h.strip() for h in buffer[0]]
     if not header or any(not h for h in header) or len(set(header)) != len(header):
         return None
-    if len(header) < 2:
+    if len(header) < 2 and not (excel or tabular):
         # 单列不算表：任何一段普通文字按单列解析都"成功"（第一行是表头、其余是行），
         # 于是 grep 去找不到 "line" 列、stats 会报"列 x 不存在"，看着像解析器坏了。
         # 交给纯文本分支，行号与 grep 才成立。
         return None
     width = len(header)
     rows: list[dict[str, str]] = []
-    for line in buffer[1 : MAX_ROWS + 1]:
+    for line in buffer[1:]:
         if len(line) < width:
             line = line + [""] * (width - len(line))
         elif len(line) > width:
@@ -156,8 +206,6 @@ def _load_csv(text: str) -> list[dict[str, str]] | None:
             # 但只有**少数几行**不齐时更像坏行，截掉即可。
             line = line[:width]
         rows.append({header[i]: line[i].strip() for i in range(width)})
-    if not rows:
-        return None
     return rows
 
 
@@ -165,7 +213,9 @@ _XLSX_SUFFIXES = (".xlsx", ".xlsm")
 
 
 def xlsx_to_text(data: bytes, *, sheet: str = "") -> tuple[str, str, int, int]:
-    """把 Excel 的一个工作表转成 CSV 文本 → ``(文本, 工作表名, 数据行数, 列数)``。
+    """把 Excel 的一个工作表转成 CSV 文本 → ``(文本, 工作表名, 探测行数, 列数)``。
+
+    探测行数超过 MAX_ROWS 时，CSV 只包含前 MAX_ROWS 行。
 
     约定**首行当表头**。业务表几乎都有表头，而把第一行数据当表头会让那一行
     永远消失；没有表头的表请让使用者先加一行。
@@ -179,7 +229,14 @@ def xlsx_to_text(data: bytes, *, sheet: str = "") -> tuple[str, str, int, int]:
     except ImportError as e:  # pragma: no cover - 依赖缺失时给一句能看懂的话
         raise QueryError("服务端没有安装 openpyxl，读不了 xlsx。") from e
     try:
+        with ZipFile(io.BytesIO(data)) as archive:
+            if sum(entry.file_size for entry in archive.infolist()) > _MAX_XLSX_EXPANDED_BYTES:
+                raise QueryError("Excel 解包后超过 64 MiB；请拆分工作簿后再查。")
         book = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except QueryError:
+        raise
+    except BadZipFile as e:
+        raise QueryError("这份文件不是有效的 Excel 工作簿。") from e
     except Exception as e:  # noqa: BLE001  坏文件、改了扩展名的别的格式都从这里出
         raise QueryError(
             f"这个 xlsx 打不开（{e}）：确认它是 Excel 文件，而不是改过扩展名的东西。"
@@ -204,7 +261,7 @@ def xlsx_to_text(data: bytes, *, sheet: str = "") -> tuple[str, str, int, int]:
             if len(cells) < len(header):
                 cells = cells + [""] * (len(header) - len(cells))
             body.append(cells[: len(header)])
-            if len(body) >= MAX_ROWS:
+            if len(body) > MAX_ROWS:
                 break
     finally:
         book.close()
@@ -214,7 +271,7 @@ def xlsx_to_text(data: bytes, *, sheet: str = "") -> tuple[str, str, int, int]:
     out = io.StringIO()
     writer = csv.writer(out)
     writer.writerow(header)
-    writer.writerows(body)
+    writer.writerows(body[:MAX_ROWS])
     return out.getvalue(), title, len(body), len(header)
 
 
@@ -457,7 +514,7 @@ def _authorize(action, arg1, arg2, dbname, source) -> int:  # noqa: ANN001, ARG0
     return sqlite3.SQLITE_OK if action in _SQL_OK else sqlite3.SQLITE_DENY
 
 
-def _install(conn: sqlite3.Connection, columns: Sequence[str], rows: Sequence[dict[str, str]]) -> None:
+def _install(conn, columns, rows, deadline: float) -> None:
     """把行装成 ``data`` 表。列全都能解析成数字才建成 NUMERIC，否则 TEXT。
 
     按列而不是按单元格判类型：同一列里一半是数字一半是文字，说明这列不是数值列
@@ -465,19 +522,26 @@ def _install(conn: sqlite3.Connection, columns: Sequence[str], rows: Sequence[di
     """
     numeric = []
     for c in columns:
+        _check_sql_time(deadline)
         values = [(row.get(c, "") or "").strip() for row in rows]
         numeric.append(all(_num(v) is not None or not v for v in values))
-    defs = ", ".join(f'"{c}" {"NUMERIC" if n else "TEXT"}' for c, n in zip(columns, numeric))
+    quoted = ['"' + c.replace('"', '""') + '"' for c in columns]
+    defs = ", ".join(f'{c} {"NUMERIC" if n else "TEXT"}' for c, n in zip(quoted, numeric))
     conn.execute(f"CREATE TABLE data ({defs})")
     placeholders = ", ".join("?" * len(columns))
-    payload = [
-        tuple(_num(row.get(c, "")) if n else (row.get(c, "") or "") for c, n in zip(columns, numeric))
-        for row in rows
-    ]
-    conn.executemany(f"INSERT INTO data VALUES ({placeholders})", payload)
+    def payload():
+        for row in rows:
+            _check_sql_time(deadline)
+            yield tuple(
+                _num(row.get(c, "")) if n else (row.get(c, "") or "")
+                for c, n in zip(columns, numeric)
+            )
+
+    conn.executemany(f"INSERT INTO data VALUES ({placeholders})", payload())
 
 
-def _mixed(columns: Sequence[str], rows: Sequence[dict[str, str]]) -> list[tuple[str, str]]:
+def _mixed(columns: Sequence[str], rows: Sequence[dict[str, str]],
+           deadline: float) -> list[tuple[str, str]]:
     """找出"大部分是数字、但掺了非数字"的列，返回 (列名, 一个反例)。
 
     这类列建成 NUMERIC 会把反例变成 NULL（``sum`` 静默少算），建成 TEXT 则
@@ -486,6 +550,7 @@ def _mixed(columns: Sequence[str], rows: Sequence[dict[str, str]]) -> list[tuple
     """
     out: list[tuple[str, str]] = []
     for c in columns:
+        _check_sql_time(deadline)
         values = [(row.get(c, "") or "").strip() for row in rows]
         filled = [v for v in values if v]
         bad = [v for v in filled if _num(v) is None]
@@ -494,7 +559,82 @@ def _mixed(columns: Sequence[str], rows: Sequence[dict[str, str]]) -> list[tuple
     return out
 
 
-def run_sql(text: str, sql: str, *, limit: int = 20) -> str:
+def _sql_timeout() -> QueryError:
+    return QueryError(f"读取表或执行 SQL 超过 {SQL_TIMEOUT_SECONDS:g} 秒；请缩小数据范围后再查。")
+
+
+def _check_sql_time(deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise _sql_timeout()
+
+
+def quarter_column(columns: Sequence[str]) -> str:
+    found = [column for column in columns if column.strip().casefold() in {"quarter", "季度"}]
+    if len(found) != 1:
+        raise QueryError("无法核实季度：需要一个明确的 quarter 或 季度 列。请确认表格口径。")
+    return found[0]
+
+
+def quarter_matches(value: Any, quarter: int) -> bool:
+    label = str(value or "").strip().casefold()
+    if not label:
+        return False
+    label = label.translate(str.maketrans("一二三四", "1234"))
+    match = re.fullmatch(r"(?:q|第)?\s*([1-4])(?:\.0+)?\s*(?:季度)?", label)
+    if match is None:
+        raise QueryError("季度列包含无法识别的值，未生成可能缺行的统计。")
+    return int(match[1]) == quarter
+
+
+@lru_cache(maxsize=2)
+def _sql_snapshot(text: str, excel_rows: int | None, format_hint: str, row_cap: int, quarter: int | None = None):
+    """复用只读数据库快照；每次查询使用独立连接和进度处理器。"""
+    started = time.monotonic()
+    deadline = started + SQL_TIMEOUT_SECONDS
+    try:
+        kind, rows, count = _source_rows(text, excel_rows, format_hint, deadline)
+    finally:
+        observability.histogram("agent_asset_query_seconds", time.monotonic() - started, stage="parse")
+    _check_sql_time(deadline)
+    if kind != "text" and count > row_cap:
+        raise _row_limit("sql", row_cap)
+    if not rows:
+        return kind, [], [], None
+    columns = list(rows[0].keys())
+    if quarter is not None:
+        column = quarter_column(columns)
+        scoped = []
+        for row in rows:
+            _check_sql_time(deadline)
+            if quarter_matches(row.get(column), quarter):
+                scoped.append(row)
+        rows = scoped
+    if len(columns) > _MAX_COLUMNS:
+        raise QueryError(
+            f"这张表有 {len(columns)} 列，超过 {_MAX_COLUMNS}：先把要用的列切出来再查。"
+        )
+    conn = sqlite3.connect(":memory:")
+    started = time.monotonic()
+    try:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_FILE_BYTES)
+        conn.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+        _install(conn, columns, rows, deadline)
+        mixed = _mixed(columns, rows, deadline)
+        snapshot = conn.serialize()
+        _check_sql_time(deadline)
+        return kind, columns, mixed, snapshot
+    except sqlite3.OperationalError as e:
+        if "interrupted" in str(e).lower():
+            raise _sql_timeout() from e
+        raise
+    finally:
+        conn.close()
+        observability.histogram("agent_asset_query_seconds", time.monotonic() - started,
+                                stage="prepare_sql")
+
+
+def _run_sql(text: str, excel_rows: int | None, format_hint: str, sql: str, *,
+             limit: int, quarter: int | None = None) -> str:
     """在 ``data`` 表上跑一条只读 SQL，把**结果**返回（原文不进上下文）。"""
     statement = (sql or "").strip()
     while statement.endswith(";"):
@@ -510,20 +650,21 @@ def run_sql(text: str, sql: str, *, limit: int = 20) -> str:
             "改数据请用 write_file；要算新列就在 SELECT 里用表达式。"
         )
 
-    kind, rows = _load(text)
-    if not rows:
+    deadline = time.monotonic() + SQL_TIMEOUT_SECONDS
+    args = (text, excel_rows, format_hint, MAX_ROWS)
+    kind, columns, mixed, snapshot = _sql_snapshot(*args) if quarter is None else _sql_snapshot(*args, quarter)
+    _check_sql_time(deadline)
+    if snapshot is None:
+        if quarter is not None:
+            raise QueryError(f"第 {quarter} 季度没有可核实的行。")
         return f"这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
-    columns = list(rows[0].keys())
-    if len(columns) > _MAX_COLUMNS:
-        raise QueryError(
-            f"这张表有 {len(columns)} 列，超过 {_MAX_COLUMNS}：先把要用的列切出来再查。"
-        )
-
     conn = sqlite3.connect(":memory:")
+    started = time.monotonic()
     try:
-        _install(conn, columns, rows)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * MAX_FILE_BYTES)
+        conn.deserialize(snapshot)
         conn.set_authorizer(_authorize)
-        deadline = time.monotonic() + SQL_TIMEOUT_SECONDS
+        _check_sql_time(deadline)
         conn.set_progress_handler(
             lambda: 1 if time.monotonic() > deadline else 0, 10_000
         )
@@ -531,36 +672,48 @@ def run_sql(text: str, sql: str, *, limit: int = 20) -> str:
             cursor = conn.execute(statement)
             fetched = cursor.fetchmany(limit + 1)
             names = [str(item[0]) for item in (cursor.description or [])]
+            if quarter is not None and (not fetched or all(cell in (None, "") for row in fetched for cell in row)):
+                raise QueryError(f"第 {quarter} 季度查询没有可核实的值。请检查筛选条件，按当前季度重查。")
         except sqlite3.OperationalError as e:
             if "interrupted" in str(e).lower():
-                raise QueryError(
-                    f"这条 SQL 跑了超过 {SQL_TIMEOUT_SECONDS:g} 秒，已中止。"
-                    "多半是少了连接条件或范围太大：加 where / 先 group 再算。"
-                ) from e
+                raise _sql_timeout() from e
             raise QueryError(f"SQL 没跑通：{e}。表名 `data`，列名：{'、'.join(columns[:20])}。") from e
         except sqlite3.Error as e:
             raise QueryError(f"SQL 没跑通：{e}。表名 `data`，列名：{'、'.join(columns[:20])}。") from e
     finally:
         conn.close()
+        observability.histogram("agent_asset_query_seconds", time.monotonic() - started,
+                                stage="execute_sql")
 
-    window = [
-        {name: _cell(value)[:_MAX_CELL] for name, value in zip(names, row)}
-        for row in fetched[:limit]
-    ]
-    more = len(fetched) > limit
-    body = _table(window, names, total=len(fetched))
-    tail = (
-        f"（命中{' 至少' if more else ''} {len(fetched)} 行，这里给前 {len(window)} 行；"
-        f"原文 {len(text)} 字符没有进上下文。）"
-    )
+    body = format_sql_result(names, fetched, limit)
     warning = ""
-    for name, example in _mixed(columns, rows):
+    for name, example in mixed:
         if name.lower() in statement.lower():
             warning += (
                 f"\n⚠️ 列 {name} 里混着非数字（例如 {example!r}）：这条查询里它按文本处理，"
                 "SUM/AVG 会把文字当 0。要精确就先 where 掉这类行，或先 filter 看一眼。"
             )
-    return f"{body}\n{tail}{warning}"
+    return f"{body}\n（原文 {len(text)} 字符没有进上下文。）{warning}"
+
+
+def format_sql_result(names: Sequence[str], fetched: Sequence[Sequence], limit: int) -> str:
+    if len(set(names)) != len(names):
+        names = _excel_header(names)
+    window = [
+        {name: _cell(value) for name, value in zip(names, row)}
+        for row in fetched[:limit]
+    ]
+    clipped = sum(len(value) > _MAX_CELL for row in window for value in row.values())
+    for row in window:
+        for name, value in row.items():
+            if len(value) > _MAX_CELL:
+                row[name] = value[:_MAX_CELL] + "…"
+    more = len(fetched) > limit
+    body = _table(window, names, total=len(fetched))
+    tail = f"（命中{' 至少' if more else ''} {len(fetched)} 行，这里展示前 {len(window)} 行。）"
+    notice = (f"（{clipped} 个单元格仅展示前 {_MAX_CELL} 字符，可用 SQL substr() 分段查询。）\n"
+              if clipped else "")
+    return f"{notice}{body}\n{tail}"
 
 
 def describe(text: str) -> str:
@@ -570,9 +723,10 @@ def describe(text: str) -> str:
     再来一次。先看一眼结构几乎不花钱（这里只回几十行），但能省掉后面一两轮试错。
     类型判断只看**非空值**：一列里多数是数字、夹了几个空，仍是 number。
     """
-    kind, rows = _load(text)
-    if not rows:
-        return f"这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
+    return run(text, op="describe")
+
+
+def _describe(text: str, kind: str, rows: list[dict[str, str]]) -> str:
     columns = list(rows[0].keys())
     sample = rows[:3]
     lines = [
@@ -602,6 +756,27 @@ def describe(text: str) -> str:
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
+def _source_rows(text: str, excel_rows: int | None, format_hint: str,
+                 deadline: float | None = None):
+    if excel_rows is not None:
+        kind, rows = "xlsx", _load_csv(text, excel=True)
+    elif format_hint == "csv":
+        kind, rows = "csv", _load_csv(text, tabular=True)
+    elif format_hint == "json":
+        payload = text.lstrip("\ufeff \r\n\t")
+        kind, rows = "json", _load_json(payload, deadline) if payload[:1] in ("[", "{") else None
+    else:
+        kind, rows = _load(text, deadline)
+    if rows is None:
+        raise QueryError(f"无法解析 {kind} 表格；请检查文件格式和表头。")
+    return kind, rows, len(rows) if excel_rows is None else excel_rows
+
+
+def _row_limit(op: str, cap: int) -> QueryError:
+    return QueryError(f"数据超过 {cap} 行，无法执行完整的 {op}；"
+                      "工作区文件可用 query_tables 做全表查询，也可以先拆分源文件。")
+
+
 def run(
     text: str,
     *,
@@ -614,6 +789,9 @@ def run(
     sql: str = "",
     limit: int = 20,
     offset: int = 0,
+    excel_rows: int | None = None,
+    format_hint: str = "",
+    quarter: int | None = None,
 ) -> str:
     """对 ``text`` 执行一次查询，返回**小结果**（表格 / 统计值 / 命中行）。"""
     choice = (op or "head").strip().lower()
@@ -622,15 +800,28 @@ def run(
     limit = max(1, min(int(limit or 20), 200))
     offset = max(0, int(offset or 0))
 
-    if choice == "describe":
-        return describe(text)
-
-    kind, rows = _load(text)
-    if not rows:
-        return f"这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
-
     if choice == "sql":
-        return run_sql(text, sql, limit=limit)
+        return _run_sql(text, excel_rows, format_hint, sql, limit=limit, quarter=quarter)
+    kind, rows, row_count = _source_rows(text, excel_rows, format_hint)
+    preview_note = ""
+    if kind != "text" and row_count > MAX_ROWS:
+        if choice not in ("describe", "head", "slice"):
+            raise _row_limit(choice, MAX_ROWS)
+        rows = rows[:MAX_ROWS]
+        preview_note = f"（数据超过 {MAX_ROWS} 行，仅处理前 {MAX_ROWS} 行；结果为部分预览。）\n"
+    if not rows:
+        if quarter is not None and choice in ("stats", "group"):
+            raise QueryError(f"第 {quarter} 季度没有可核实的行。")
+        return f"{preview_note}这份数据是空的（识别为 {kind}，原文 {len(text)} 字符）。"
+
+    if choice == "describe":
+        return preview_note + _describe(text, kind, rows)
+
+    if quarter is not None:
+        scope_column = quarter_column(list(rows[0]))
+        rows = [row for row in rows if quarter_matches(row.get(scope_column), quarter)]
+        if not rows:
+            raise QueryError(f"第 {quarter} 季度没有可核实的行。")
 
     if kind == "text" and choice in ("stats", "group", "filter"):
         raise QueryError(
@@ -639,9 +830,9 @@ def run(
         )
 
     if choice == "head":
-        return _slice(rows, offset=0, limit=limit)
+        return preview_note + _slice(rows, offset=0, limit=limit)
     if choice == "slice":
-        return _slice(rows, offset=offset, limit=limit)
+        return preview_note + _slice(rows, offset=offset, limit=limit)
     if choice == "stats":
         return _stats(rows, column=column)
     if choice == "group":

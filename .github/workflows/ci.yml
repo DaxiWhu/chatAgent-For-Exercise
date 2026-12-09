@@ -131,6 +131,12 @@ jobs:
           EMBEDDING_API_KEY: ""
         run: pytest tests/ -q -p no:cacheprovider
 
+      - name: 用实际 PromQL 验证 Agent 告警
+        run: |
+          docker run --rm -v "$PWD/deploy/monitoring:/rules:ro" -w /rules \
+            --entrypoint /bin/promtool prom/prometheus:v2.54.1 \
+            test rules tests/agent-alerts.test.yml
+
   # ------------------------------------------------------------------
   # 1.5) 跨轮对话历史的**真库**测试
   # ------------------------------------------------------------------
@@ -360,12 +366,33 @@ jobs:
             --baseline scripts/agent_tool_eval_baseline.json \
             --json agent-tool-eval.json
 
+      - name: 业务终态、故障恢复与执行效率评测
+        if: ${{ !cancelled() }}
+        env:
+          AGENT_LLM_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          AGENT_LLM_MODEL: deepseek-chat
+          AGENT_LLM_API_BASE: https://api.deepseek.com
+          AGENT_STRUCTURED_OUTPUT: json_object
+          DB_URL: ""
+        run: python -m scripts.eval_business --repeat 3 --plan-probe --yes-spend --output agent-business-eval.json
+
+      - name: 开放改稿评审校准
+        if: ${{ !cancelled() && vars.EVAL_JUDGE_MODEL != '' }}
+        env:
+          EVAL_JUDGE_MODEL: ${{ vars.EVAL_JUDGE_MODEL }}
+          EVAL_JUDGE_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          EVAL_JUDGE_API_BASE: https://api.deepseek.com
+        run: python -m scripts.eval_rubric --model "$EVAL_JUDGE_MODEL" --yes-spend --output agent-rubric-eval.json
+
       - name: 上传明细（无论成败）
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: agent-tool-eval
-          path: agent-tool-eval.json
+          path: |
+            agent-tool-eval.json
+            agent-business-eval.json
+            agent-rubric-eval.json
           if-no-files-found: warn
 
   # ------------------------------------------------------------------

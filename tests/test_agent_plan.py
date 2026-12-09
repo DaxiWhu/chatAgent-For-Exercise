@@ -22,7 +22,7 @@ import pytest
 
 from src import observability
 from src.agents import approval, plan, policy, toolselect, tools
-from src.agents.steps import ToolContractError, ToolStep
+from src.agents.steps import ToolContractError, ToolStep, active_plan_step, plan_step_key
 
 #: 为什么不用 ``tmp_path``：本机 DSH 沙箱下 pytest 建的临时目录是 ``0o700``，
 #: 连创建者自己都列不动（``WinError 5``）。统一在仓库内的 ``tests/_scratch/`` 下建。
@@ -107,7 +107,8 @@ def _call(name: str, ctx, arguments: dict) -> str:
 def _ok_action(ctx, name: str = "kb_search") -> None:
     """往步骤清单里补一条"这个动作真的成功了"。"""
     ctx.steps.steps.append(
-        ToolStep(seq=len(ctx.steps.steps) + 1, tool=name, status="ok", settled=True)
+        ToolStep(seq=len(ctx.steps.steps) + 1, tool=name, status="ok", settled=True,
+                 plan_key=plan_step_key(active_plan_step(ctx)))
     )
 
 
@@ -256,6 +257,18 @@ def test_finish_step_accepts_a_completion_backed_by_an_action(state):
     )
     assert "1/2 已完成" in out
     assert state.plan.steps[0].status == "done"
+    assert state.plan.steps[0].evidence_actions == [1]
+
+
+def test_an_action_from_the_first_step_cannot_complete_the_second(state):
+    _call("update_plan", state, {"steps": GOOD_STEPS})
+    _ok_action(state, "kb_search")
+    _ok_action(state, "list_assets")
+    output = _call("finish_step", state, {
+        "step_id": "2", "status": "done", "result": "report.md 写出 2KB",
+    })
+    assert "本步骤的成功工具动作" in output
+    assert state.plan.steps[1].status == "pending"
 
 
 def test_replanning_the_rest_keeps_what_already_happened(state):
@@ -340,8 +353,8 @@ def test_reordering_finished_steps_is_refused(sink, state):
     """先后顺序记录着因果，不能为了好看重排。"""
     _call("update_plan", state, {"steps": GOOD_STEPS})
     _ok_action(state, "kb_search")
-    _ok_action(state, "list_assets")
     _call("finish_step", state, {"step_id": "1", "status": "done", "result": "3 条结论，带 [1] 出处"})
+    _ok_action(state, "list_assets")
     _call("finish_step", state, {"step_id": "2", "status": "done", "result": "report.md 写出 2KB"})
     out = _call("update_plan", state, {"steps": [GOOD_STEPS[1], GOOD_STEPS[0]]})
     assert "相对顺序变了" in out
@@ -372,8 +385,8 @@ def test_closing_the_plan_marks_it_done(sink, state):
     """计划走到头要留一个终点标记：全绿是 done，混着 blocked 是 blocked。"""
     _call("update_plan", state, {"steps": GOOD_STEPS})
     _ok_action(state, "kb_search")
-    _ok_action(state, "save_text_asset")
     _call("finish_step", state, {"step_id": "1", "status": "done", "result": "3 条结论，带 [1] 出处"})
+    _ok_action(state, "save_text_asset")
     _call("finish_step", state, {"step_id": "2", "status": "done", "result": "report.md 写出 2KB"})
     assert state.plan.closed() is True
     assert {"outcome": "done", "amount": 1} in sink.values("agent_plan_closed_total")

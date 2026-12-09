@@ -109,7 +109,7 @@ from typing import Any
 from .. import observability
 from ..envutil import env_float, env_int
 from ..model_env import agent_model_config
-from . import history_budget, memory_store
+from . import budget, history_budget, memory_store
 from .compaction_store import InMemoryCompactionStore
 from .history_budget import count_tokens, history_token_limit, is_user_item
 
@@ -531,6 +531,7 @@ _SUMMARY_PROMPT = (
     "  * 这段对话里没有任何关于用户的长期信息就写「(none)」——**不要**为了填满而编，"
     "也**不要**把一次性的任务内容（这次要改哪个文件、这次跑什么命令）写进来。\n"
     "**逐字保留**（不许改写成概括）：文件路径、命令、报错原文、标识符、数值、日期、"
+    "会话数据编号、数据结果引用、执行记录引用（逐字保留完整编号）、"
     "函数签名、语法片段，以及用户的原话（尤其是纠正过你的那几句）。"
     "这些东西极易被「总结得通顺」抹掉，而它们改一个字就失效。\n"
     "硬性要求：**不许编造原文里没有的信息**（看不出成败就写「结果未明」）；"
@@ -800,17 +801,8 @@ def _note_failure(exc: BaseException, *, stage: str) -> None:
 
 
 def _segment_body(segment: list[Any]) -> str:
-    """拼出交给摘要模型的正文（太长时**从最老的开始丢**，见 ``_max_segment_chars``）。"""
-    lines = [_item_text(x) for x in segment]
-    lines = [x for x in lines if x.strip()]
-    body = "\n".join(lines)
-    limit = _max_segment_chars()
-    if len(body) > limit:
-        logging.warning("待压缩的历史有 %d 字符，超过上限 %d ⇒ 只把最近的那部分交给摘要",
-                        len(body), limit)
-        observability.counter("agent_history_compaction_truncated_total")
-        body = body[-limit:]
-    return body
+    """渲染全部待覆盖的历史，分批由调用方处理。"""
+    return "\n".join(line for item in segment if (line := _item_text(item)).strip())
 
 
 def summarize_items(
@@ -844,13 +836,41 @@ def summarize_items(
     body = _segment_body(segment)
     if not body.strip():
         return ""
+    limit = _max_segment_chars()
+    if len(body) <= limit:
+        return _summarize_body(client, body, goal=goal, on_usage=on_usage)
+
+    # 逐批推进。已有摘要完整带到下一批，任何一批失败时整段都不记作已覆盖。
+    position = 0
+    previous = ""
+    result = ""
+    while position < len(body):
+        prefix = f"前面各批的摘要：\n{previous}\n\n本批历史：\n" if previous else ""
+        room = limit - len(prefix)
+        if room < limit // 2:
+            return ""
+        end = min(len(body), position + room)
+        if end < len(body):
+            newline = body.rfind("\n", position + room // 2, end)
+            if newline >= 0:
+                end = newline + 1
+        result = _summarize_body(client, prefix + body[position:end], goal=goal, on_usage=on_usage)
+        previous, _ = _split_summary(result)
+        if not previous:
+            return ""
+        position = end
+    return result
+
+
+def _summarize_body(client, body: str, *, goal: str, on_usage: Any) -> str:
     model, _, _ = _model_config()
     # 计时段**只包住模型调用**，不包 `_segment_body` 的拼装与写压缩记录 —— 后者只是
     # 一次数据库写，不在这里归因。
     # 只有"摘要这一次出站调用"是新增在首 token 延迟上、却完全没有归因出口的那一段。
     started = time.perf_counter()
     try:
-        resp = client.chat.completions.create(
+        resp = budget.bypass_request(
+            client,
             model=model,
             messages=[
                 {"role": "system",
@@ -925,6 +945,26 @@ def _segment_with_prior(segment: list[Any], prior: dict | None) -> list[Any]:
     if not summary.strip():
         return segment
     return [{"role": "system", "content": summary}, *segment]
+
+
+def _reference_large_history_item(item: Any, number: int) -> Any:
+    """旧会话已有的大原文仍可按编号回查，摘要请求只引用它。"""
+    from .chat_data import oversized
+
+    if not isinstance(item, dict):
+        return item
+    field = "output" if item.get("type") == "function_call_output" else "content"
+    body = item.get(field)
+    if not isinstance(body, str):
+        return item
+    data_output = field == "output" and body.startswith("[数据结果 ") and len(body) > 700
+    if not data_output and not (item.get("role") == "user" and oversized(body)):
+        return item
+    return {
+        **item,
+        field: f"{body[:320]}\n…\n{body[-120:]}\n"
+               f"[历史原文 {number}，{len(body)} 字符。用 read_history(start={number}, limit=1) 回查。]",
+    }
 
 
 def _memory_marker() -> str:
@@ -1005,7 +1045,7 @@ def project_history(history: list[Any], record: dict | None) -> list[Any]:
     memory = _memory_items(history)
     return [{"role": "system", "content": _SUMMARY_PREAMBLE + summary},
             *memory,
-            *history[covered:]]
+            *(item for item in history[covered:] if not _is_memory_item(item))]
 
 
 def _session_replacement(summary: str, tail: list[Any]) -> list[Any]:
@@ -1072,7 +1112,7 @@ class CompactingSession:
         self.session_settings = getattr(inner, "session_settings", None)
 
     # -- 协议方法 ----------------------------------------------------------
-    async def get_items(self, *args: Any, **kwargs: Any) -> Any:
+    async def get_items(self, *args: Any, _transcript: bool = False, **kwargs: Any) -> Any:
         """读历史 = 库里那份 + 最新压缩记录 ⇒ 投影。
 
         参数原样透传（官方会传 ``limit``）。没有记录时**完全走原路**，连一次多余的
@@ -1080,11 +1120,38 @@ class CompactingSession:
         """
         record = await _latest_record(self._store, self.session_id, stage="project")
         if record is None:
+            read_context = getattr(self._store, "read_context", None)
+            budget = history_token_limit()
+            if read_context is not None and budget is not None and not _transcript and (
+                not args or args == (None,)
+            ) and kwargs.get("limit") is None:
+                try:
+                    return await read_context(self.session_id, budget, _memory_marker())
+                except (TypeError, ValueError):
+                    # Let the SDK handle legacy malformed rows.
+                    pass
             return await self._inner.get_items(*args, **kwargs)
-        # 有记录 ⇒ 必须拿全量才能按"前 N 条"切。``limit`` 不再透传：投影后的条数
-        # 已经不等于库里的条数，把 limit 交给内层会让"摘要 + 尾部"被截在半路。
+        read_tail = getattr(self._store, "read_tail", None)
+        summary = record.get("summary") or ""
+        if read_tail is not None and summary.strip() and int(record["covered_items"]) > 0:
+            try:
+                page = await read_tail(self.session_id, record, memory_marker=_memory_marker(),
+                                       budget=None if _transcript else history_token_limit())
+            except (ValueError, TypeError):
+                # 有损坏的条目时，让 SDK 用它自己的反序列化与跳过规则。
+                pass
+            else:
+                if page is None:
+                    return await self._inner.get_items(*args, **kwargs)
+                tail, memories = page
+                return [{"role": "system", "content": _SUMMARY_PREAMBLE + summary},
+                        *_memory_items([*memories, *tail]),
+                        *(item for item in tail if not _is_memory_item(item))]
         history = list(await self._inner.get_items() or [])
         return project_history(history, record)
+
+    async def get_transcript(self) -> Any:
+        return await self.get_items(_transcript=True)
 
     async def read_raw(self, start: int = 0, end: int | None = None) -> list[Any]:
         """按**库里的下标**读回原始条目（压缩记录覆盖过的那段也能读）。
@@ -1095,8 +1162,38 @@ class CompactingSession:
         ⚠️ 不做任何裁剪：调用方要自己控制范围。把整段历史一次性塞回上下文，
         等于把压缩刚省下的 token 又还回去 —— 而且这一轮的成本会高出好几倍。
         """
+        read_range = getattr(self._store, "read_range", None)
+        if read_range is not None and start >= 0 and (end is None or end >= start):
+            return await read_range(self.session_id, start, None if end is None else end - start)
         history = list(await self._inner.get_items() or [])
         return history[start:end]
+
+    async def read_raw_page(self, start: int, limit: int) -> tuple[int, list[Any]]:
+        if start == 0:
+            record = await _latest_record(self._store, self.session_id, stage="readback")
+            covered = int((record or {}).get("covered_items") or 0)
+            start = max(1, covered - limit + 1)
+        return start, await self.read_raw(start - 1, start - 1 + limit)
+
+    async def search_history(self, query: str, limit: int):
+        return await self._store.search_history(self.session_id, query, limit)
+
+    async def save_chat_data(self, tenant, owner, reference, body):
+        save = getattr(self._store, "save_chat_data", None)
+        if save is None:
+            return False
+        await save(self.session_id, tenant, owner, reference, body)
+        return True
+
+    async def load_chat_data(self, tenant, owner, reference):
+        load = getattr(self._store, "load_chat_data", None)
+        return await load(self.session_id, tenant, owner, reference) if load is not None else None
+
+    async def save_table_scope(self, tenant, owner, previous, body):
+        save = getattr(self._store, "save_table_scope", None)
+        if save is None:
+            return False
+        return await save(self.session_id, tenant, owner, previous, body)
 
     async def add_items(self, *args: Any, **kwargs: Any) -> Any:
         async with self._lock:
@@ -1108,6 +1205,9 @@ class CompactingSession:
 
     async def clear_session(self, *args: Any, **kwargs: Any) -> Any:
         async with self._lock:
+            invalidate = getattr(self._store, "invalidate", None)
+            if invalidate is not None:
+                await invalidate(self.session_id)
             return await self._inner.clear_session(*args, **kwargs)
 
     # -- 压缩入口 ----------------------------------------------------------
@@ -1204,9 +1304,21 @@ async def _compact_once(inner: Any, lock: asyncio.Lock, *, session_id: str,
     """
     if store is None:
         store = InMemoryCompactionStore()
+    read_tail = getattr(store, "read_tail", None)
+    history_revision = getattr(store, "history_revision", None)
+
+    async def read_uncovered(record):
+        if read_tail is not None and record and int(record["covered_items"]) > 0:
+            page = await read_tail(session_id, record)
+            if page is not None:
+                return page[0], int(record["covered_items"])
+        return list(await inner.get_items() or []), 0
+
     async with _lock_or_none(lock):
+        prior = await _latest_record(store, session_id, stage=f"{stage}_record_read")
         try:
-            history = list(await inner.get_items() or [])
+            revision = await history_revision(session_id) if history_revision is not None else None
+            history, offset = await read_uncovered(prior)
         except Exception as e:  # noqa: BLE001  读不出来 ⇒ 什么都不做
             _note_failure(e, stage=f"{stage}_read")
             return 0
@@ -1214,15 +1326,17 @@ async def _compact_once(inner: Any, lock: asyncio.Lock, *, session_id: str,
                                budget=0 if force else tail_budget())
         if keep_from is None:
             return 0
-        prior = await _latest_record(store, session_id, stage=f"{stage}_record_read")
         # 上一代已经盖到哪儿。它之前的原文**不再**交给摘要模型：那些内容已经浓缩在
         # 上一代摘要里了，再读一遍等于每代都把全量历史重读一次。
         baseline = int(prior.get("covered_items") or 0) if prior else 0
-        if keep_from <= baseline:
+        if offset + keep_from <= baseline:
             return 0
         summarized_upto = keep_from
 
-    segment = _segment_with_prior(history[baseline:keep_from], prior)
+    segment = _segment_with_prior([
+        _reference_large_history_item(item, number)
+        for number, item in enumerate(history[baseline - offset:keep_from], baseline + 1)
+    ], prior)
     body, candidates = _split_summary(await _summarize_async(segment))
     if not body:
         # 只剩记忆块（或整段空）⇒ 这次没有可用的摘要，不压也不落候选：
@@ -1233,20 +1347,30 @@ async def _compact_once(inner: Any, lock: asyncio.Lock, *, session_id: str,
 
     async with _lock_or_none(lock):
         try:
-            fresh = list(await inner.get_items() or [])
+            latest = await _latest_record(store, session_id, stage=f"{stage}_record_read")
+            if latest != prior:
+                return 0
+            if history_revision is None:
+                fresh, fresh_offset = await read_uncovered(prior)
+            elif await history_revision(session_id) != revision:
+                observability.counter("agent_history_compaction_skipped_total", reason="moved")
+                return 0
+            else:
+                fresh, fresh_offset = history, offset
         except Exception as e:  # noqa: BLE001
             _note_failure(e, stage=f"{stage}_reread")
             return 0
         new_keep_from = _plan_tail(fresh, cap=keep,
                                    budget=0 if force else tail_budget())
-        if new_keep_from is None or new_keep_from > summarized_upto:
+        if (fresh_offset != offset or new_keep_from != summarized_upto
+                or fresh[:summarized_upto] != history[:summarized_upto]):
             # 期间有新轮次落进来（边界往外推了）⇒ 这次摘要覆盖不到它，放弃。
             observability.counter("agent_history_compaction_skipped_total", reason="moved")
             logging.info("历史压缩放弃本轮：摘要期间历史变了（边界 %d → %d）",
                          summarized_upto, new_keep_from)
             return 0
         shadowed = sum(history_budget._item_tokens(x)
-                       for x in fresh[baseline:new_keep_from])
+                       for x in fresh[baseline - offset:new_keep_from])
         if prior:
             # 上一代摘要也在被取代之列。不算它的话，"新旧摘要一样大"会被当成有效
             # 压缩，于是每一轮都白压一次，摘要还会一代代变长。
@@ -1258,22 +1382,26 @@ async def _compact_once(inner: Any, lock: asyncio.Lock, *, session_id: str,
                             summary_tokens, shadowed)
             return 0
         try:
-            await store.record(
-                session_id, covered_items=new_keep_from, summary=body,
+            recorded = await store.record(
+                session_id, covered_items=offset + new_keep_from, summary=body,
                 summary_tokens=summary_tokens, shadowed_tokens=shadowed, scope="history",
+                **({"expected_revision": revision} if history_revision is not None else {}),
             )
+            if history_revision is not None and recorded is None:
+                observability.counter("agent_history_compaction_skipped_total", reason="moved")
+                return 0
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001  记录写失败 ⇒ 这轮没压（日志没动过）
             _note_failure(e, stage=f"{stage}_record")
             return 0
 
-    dropped = new_keep_from - baseline
+    dropped = offset + new_keep_from - baseline
     observability.counter("agent_history_compacted_total", scope=stage)
     observability.histogram("agent_history_compacted_items", dropped)
     logging.info(
         "历史压缩完成（%s）：新覆盖 %d 条（累计覆盖 %d 条，原文还剩 %d 条，会话=%s）",
-        stage, dropped, new_keep_from, len(fresh) - new_keep_from, session_id or "-",
+        stage, dropped, offset + new_keep_from, len(fresh) - new_keep_from, session_id or "-",
     )
     return dropped
 

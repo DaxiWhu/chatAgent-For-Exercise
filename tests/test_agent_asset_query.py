@@ -171,8 +171,28 @@ def test_a_huge_table_is_truncated_at_the_row_cap(monkeypatch):
     monkeypatch.setattr(assetquery, "MAX_ROWS", 3)
     text = "n,v\n1,a\n2,b\n3,c\n4,d\n5,e\n"
     out = assetquery.run(text, op="head", limit=3)
-    assert "共 3 行" in out, "超过行数上限时必须只认前 N 行，并在提示里说清"
+    assert "仅处理前 3 行" in out
     assert "4 | d" not in out
+
+
+@pytest.mark.parametrize("text", [
+    "n,v\n1,a\n2,b\n3,c\n4,d\n",
+    '[{"n":1},{"n":2},{"n":3},{"n":4}]',
+    '{"data":[{"n":1},{"n":2},{"n":3},{"n":4}],"status":"ok"}',
+])
+def test_oversized_tables_only_allow_explicitly_partial_previews(monkeypatch, text):
+    monkeypatch.setattr(assetquery, "MAX_ROWS", 3)
+    for op in ("describe", "head", "slice"):
+        assert "仅处理前 3 行" in assetquery.run(text, op=op)
+    for op in ("stats", "group", "filter", "grep", "sql"):
+        with pytest.raises(assetquery.QueryError, match="超过 3 行"):
+            assetquery.run(text, op=op, column="n", sql="SELECT SUM(n) FROM data")
+
+
+def test_table_at_the_row_cap_can_still_be_aggregated(monkeypatch):
+    monkeypatch.setattr(assetquery, "MAX_ROWS", 3)
+    text = "n,v\n1,a\n2,b\n3,c\n"
+    assert "合计 = 6" in assetquery.run(text, op="stats", column="n")
 
 
 # --------------------------------------------------------------------------- #
@@ -249,10 +269,94 @@ def test_sql_is_interrupted_instead_of_running_forever():
     assert time.monotonic() - started < assetquery.SQL_TIMEOUT_SECONDS + 3
 
 
+def test_different_sql_queries_reuse_the_prepared_table(monkeypatch):
+    installed = []
+    original = assetquery._install
+
+    def counted(*args):
+        installed.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(assetquery, "_install", counted)
+    text = "amount,area\n11,east\n13,west\n"
+    assert "\n2\n" in assetquery.run(text, op="sql", sql="SELECT COUNT(*) FROM data")
+    assert "\n24\n" in assetquery.run(text, op="sql", sql="SELECT SUM(amount) FROM data")
+    assert installed == [True]
+
+
 def test_sql_says_when_there_are_more_rows_than_it_shows():
     body = "n,v\n" + "\n".join(f"{i},{i}" for i in range(50)) + "\n"
     out = assetquery.run(body, op="sql", sql="select * from data", limit=5)
     assert "至少" in out
+
+
+def test_sql_labels_truncated_cells():
+    result = assetquery.run("id,text\n1," + "x" * 330 + "END\n",
+                            op="sql", sql="SELECT text FROM data")
+    assert "1 个单元格仅展示前 300 字符" in result
+    assert "substr()" in result and "END" not in result
+
+
+def test_full_query_joins_and_counts_rows_beyond_preview_cap(monkeypatch, scratch, state):
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+    large = scratch / "large.csv"
+    large.write_text(
+        "id,amount,note\n" + ("001,1," + "x" * 170 + "\n") * 50_000 + "002,1000,last row\n",
+        encoding="utf-8",
+    )
+    assert large.stat().st_size > assetquery.MAX_FILE_BYTES
+    (scratch / "labels.json").write_text(
+        '{"source":"labels","records":[{"id":"001"},{"id":"002"},{"id":"1"}],"ok":true}',
+        encoding="utf-8",
+    )
+    result = _call(
+        tools.query_tables, state, paths=["large.csv", "labels.json"],
+        sql="SELECT COUNT(*) AS records, SUM(CAST(data.amount AS INTEGER)) AS total "
+            "FROM data JOIN data2 ON data.id = data2.id",
+    )
+    assert "50001 | 51000" in result
+    assert "完整扫描了 50004 条源数据" in result
+
+
+def test_preview_reads_different_queries_of_one_version_only_once(monkeypatch, scratch, state):
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+    (scratch / "read-once.csv").write_text(CSV, encoding="utf-8")
+    original = tools.workspace.Workspace.read
+    reads = []
+
+    def spy(ws, rel, **kwargs):
+        reads.append(rel)
+        return original(ws, rel, **kwargs)
+
+    monkeypatch.setattr(tools.workspace.Workspace, "read", spy)
+    _call(tools.query_asset, state, path="read-once.csv", op="head")
+    _call(tools.query_asset, state, path="read-once.csv", op="stats", column="revenue")
+    assert reads == ["read-once.csv"]
+
+
+def test_data_results_are_budgeted_deduplicated_and_replaced_with_receipts(monkeypatch, state):
+    from types import SimpleNamespace
+
+    from src.agents import chat_data, history_budget
+
+    monkeypatch.setenv("AGENT_DATA_RESULT_TOKEN_BUDGET", "1050")
+    monkeypatch.setattr(history_budget, "count_tokens", len)
+    ctx = SimpleNamespace(context=state, tool_arguments='{"op":"head"}')
+    raw = "z" * 800
+    result = tools._data_result(ctx, "query_asset", raw)
+    assert result.endswith(raw) and "数据结果 " in result
+    assert raw not in tools._data_result(ctx, "query_asset", raw)
+    assert "额度不足" in tools._data_result(ctx, "query_asset", "y" * 300)
+
+    item = {"type": "function_call_output", "call_id": "c1", "output": result}
+    first = [item]
+    chat_data.compact_tool_results(first, state)
+    assert first[0]["output"] == result
+    later = [item]
+    chat_data.compact_tool_results(later, state)
+    assert len(later[0]["output"]) < len(result)
+    assert "read_history(result_ref=" in later[0]["output"]
+    assert raw in state.data_payloads.values()
 
 
 def test_sql_works_on_plain_text_as_one_line_column():
@@ -305,6 +409,115 @@ def test_the_query_tool_is_hidden_until_a_workspace_is_configured(monkeypatch):
     assert "query_asset" not in [t.name for t in tools.workspace_tools()]
     monkeypatch.setenv("AGENT_WORKSPACE_DIR", ".")
     assert "query_asset" in [t.name for t in tools.workspace_tools()]
+
+
+def test_chat_entry_advertises_and_runs_read_only_workspace_query(monkeypatch, scratch):
+    from src import turn
+    from src.agents import runner
+    from tests._agents_testkit import ScriptedModel, call, say
+
+    monkeypatch.setattr(runner, "session_for", lambda _: None)
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+    (scratch / "sales.csv").write_text("n,v\n1,a\n2,b\n", encoding="utf-8")
+    model = ScriptedModel([
+        call("query_asset", {"path": "sales.csv", "op": "stats", "column": "n"}, "query"),
+        say("合计为 3。"),
+    ])
+    monkeypatch.setattr(runner.runtime, "get_model", lambda: model)
+    req = turn.TurnRequest(prompt="统计 sales.csv 的 n 列合计", thread_id="asset-query")
+    asyncio.run(turn.run_turn(req, context=turn.build_context(tenant="", asset_dir=scratch)))
+    assert {"list_data", "query_asset"} <= model.tool_names()
+    assert "write_file" not in model.tool_names()
+    assert "合计 = 3" in str(model.calls[1].input)
+
+    monkeypatch.delenv("AGENT_WORKSPACE_DIR")
+    disabled = ScriptedModel([say("工作区未配置。")])
+    monkeypatch.setattr(runner.runtime, "get_model", lambda: disabled)
+    asyncio.run(turn.run_turn(req, context=turn.build_context(tenant="", asset_dir=scratch)))
+    assert not {"list_data", "query_asset"} & disabled.tool_names()
+
+
+def test_long_paste_is_queryable_without_putting_the_rows_in_model_input(monkeypatch, scratch):
+    import hashlib
+
+    from src import turn
+    from src.agents import runner
+    from tests._agents_testkit import ScriptedModel, call, say
+
+    monkeypatch.setattr(runner, "session_for", lambda _: None)
+    monkeypatch.setenv("AGENT_CHAT_DATA_MIN_CHARS", "1200")
+    prompt = "统计价格\n```csv\nid,amount\n" + "RAW_ROW,3\n" * 150 + "```\n给出合计"
+    reference = hashlib.sha256(prompt.encode()).hexdigest()[:32]
+    model = ScriptedModel([
+        call("query_chat_data", {"reference": reference, "op": "sql",
+             "sql": "SELECT SUM(amount) AS total FROM data"}, "lookup"),
+        say("合计 450。"),
+    ])
+    monkeypatch.setattr(runner.runtime, "get_model", lambda: model)
+    req = turn.TurnRequest(prompt=prompt, thread_id="raw-paste")
+    asyncio.run(turn.run_turn(req, context=turn.build_context(tenant="", asset_dir=scratch)))
+    assert reference in str(model.calls[0].input)
+    assert all("RAW_ROW" not in str(frame.input) for frame in model.calls)
+    assert "450" in str(model.calls[1].input)
+
+
+def test_named_table_rejects_an_answer_without_source_evidence(monkeypatch, scratch):
+    from src import turn
+    from src.agents import runner
+    from tests._agents_testkit import ScriptedModel, call, say
+
+    monkeypatch.setattr(runner, "session_for", lambda _: None)
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+    (scratch / "sales.csv").write_text("n\n1\n2\n", encoding="utf-8")
+    model = ScriptedModel([
+        say("合计为 42。"),
+        call("query_asset", {"path": "sales.csv", "op": "stats", "column": "n"}, "query"),
+        say("合计为 3。"),
+    ])
+    monkeypatch.setattr(runner.runtime, "get_model", lambda: model)
+    req = turn.TurnRequest(prompt="统计 sales.csv 的合计", thread_id="asset-proof")
+    streamed = []
+
+    async def push(value, call_id):
+        streamed.append(value)
+
+    outcome = asyncio.run(turn.run_turn(
+        req, context=turn.build_context(tenant="", asset_dir=scratch), on_text=push,
+    ))
+    assert outcome.answer == "合计为 3。"
+    assert not streamed
+    assert "缺少指定源表" in str(model.calls[1].input)
+
+
+def test_oversized_excel_sheet_cannot_return_a_partial_sql_total(monkeypatch, scratch, state):
+    from openpyxl import Workbook
+
+    monkeypatch.setattr(assetquery, "MAX_ROWS", 2)
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+    book = Workbook()
+    for value in ("n", 1, 2, 100):
+        book.active.append([value])
+    book.save(scratch / "large.xlsx")
+    out = _call(tools.query_asset, state, path="large.xlsx", op="sql",
+                sql="SELECT COUNT(*) FROM data")
+    assert "超过 2 行" in out
+    preview = _call(tools.query_asset, state, path="large.xlsx", op="head")
+    assert "仅处理前 2 行" in preview
+    monkeypatch.setattr(assetquery, "MAX_ROWS", 3)
+    total = _call(tools.query_asset, state, path="large.xlsx", op="sql",
+                  sql="SELECT COUNT(*) AS rows, SUM(n) AS total FROM data")
+    assert "3 | 103" in total
+
+
+def test_single_column_csv_keeps_its_header_and_row_limit(monkeypatch, scratch, state):
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(scratch))
+    monkeypatch.setattr(assetquery, "MAX_ROWS", 2)
+    source = scratch / "single.csv"
+    source.write_text("\ufeffn\n1\n2\n", encoding="utf-8")
+    sql = "SELECT COUNT(*) AS records, SUM(n) AS total FROM data"
+    assert "2 | 3" in _call(tools.query_asset, state, path="single.csv", op="sql", sql=sql)
+    source.write_text("\ufeffn\n1\n2\n100\n", encoding="utf-8")
+    assert "超过 2 行" in _call(tools.query_asset, state, path="single.csv", op="sql", sql=sql)
 
 
 def test_the_tool_returns_the_answer_and_says_the_original_stayed_put(
@@ -536,7 +749,8 @@ def test_the_same_query_is_not_recomputed(monkeypatch, scratch, state, sink):
     first = _call(tools.query_asset, state, path="sales.csv", op="stats", column="revenue")
     second = _call(tools.query_asset, state, path="sales.csv", op="stats", column="revenue")
 
-    assert first == second
+    assert "合计" in first
+    assert "相同的查询结果已在本次任务返回" in second
     assert sink.values("agent_asset_query_cache_hits_total") == [{"amount": 1}]
 
 

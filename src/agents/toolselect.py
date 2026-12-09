@@ -68,12 +68,15 @@ _DEFAULT_KEEP = (
     "read_asset",
     "remember",
     "recall_memory",
+    "read_history",
     "forget",
     "read_file",
     "write_file",
     # 查询口与读写口同进退：裁掉它而留下 read_file，模型就只能把大文件整份读进来 ——
     # 那正是这条注释下面"上下文管理"要避免的形态。
     "query_asset",
+    "query_chat_data",
+    "query_tables",
     # 清单是查询的入口：模型不知道有什么文件时，先列一遍再决定查哪个。
     "list_data",
     # 计划工具必须永远在场：如果被裁掉，模型会"照着计划做事"却没有更新进度的手段，

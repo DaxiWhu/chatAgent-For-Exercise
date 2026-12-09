@@ -164,6 +164,7 @@ class ReviewQueue:
                     "  draft      text,"
                     "  score      integer,"
                     "  feedback   text,"
+                    "  execution  jsonb,"
                     "  status     text NOT NULL DEFAULT 'pending',"
                     "  resolved_by      text NOT NULL DEFAULT '',"
                     "  resolved_via     text NOT NULL DEFAULT '',"
@@ -179,6 +180,7 @@ class ReviewQueue:
                     ("resolved_via", "text NOT NULL DEFAULT ''"),
                     ("resolution_note", "text"),
                     ("resolved_at", "timestamptz"),
+                    ("execution", "jsonb"),
                 ):
                     cur.execute(
                         f"ALTER TABLE review_queue ADD COLUMN IF NOT EXISTS {col} {typ}"
@@ -205,7 +207,7 @@ class ReviewQueue:
             self._ensure_schema(conn)
         return True
 
-    def add(self, thread_id, draft="", score=None, feedback="", tenant=""):
+    def add(self, thread_id, draft="", score=None, feedback="", tenant="", execution=None):
         """写入/更新一条待审记录，并异步发通知。
 
         thread_id: 会话 id（主键，同一会话重复触发只更新不新增）。
@@ -222,6 +224,7 @@ class ReviewQueue:
         item = {
             "thread_id": thread_id, "tenant": tenant or "",
             "draft": draft or "", "score": score, "feedback": feedback or "",
+            "execution": execution,
             "status": "pending", "created_at": _now_iso(),
             # 审计字段**建记录时就占位**（而不是等 resolve 时才出现）：内存后端与
             # PG 后端的记录形状必须一致，否则调用方要按后端分支取值 —— 那正是
@@ -237,14 +240,16 @@ class ReviewQueue:
                     with conn.cursor() as cur:
                         cur.execute(
                             "INSERT INTO review_queue "
-                            "(thread_id, tenant, draft, score, feedback, status) "
-                            "VALUES (%s,%s,%s,%s,%s,'pending') "
+                            "(thread_id, tenant, draft, score, feedback, execution, status) "
+                            "VALUES (%s,%s,%s,%s,%s,%s::jsonb,'pending') "
                             "ON CONFLICT (thread_id) DO UPDATE SET "
                             "  tenant=EXCLUDED.tenant, draft=EXCLUDED.draft, "
                             "  score=EXCLUDED.score, feedback=EXCLUDED.feedback, "
+                            "  execution=EXCLUDED.execution, "
                             "  status='pending', updated_at=now()",
                             (thread_id, item["tenant"], item["draft"],
-                             None if score is None else int(score), item["feedback"]),
+                             None if score is None else int(score), item["feedback"],
+                             _safe_json(execution) if execution is not None else None),
                         )
                 ok = True
             except Exception as e:  # noqa: BLE001  （降级内存，不影响对话）
@@ -380,7 +385,7 @@ class ReviewQueue:
                         cur.execute(
                             "SELECT thread_id, tenant, draft, score, feedback, status, "
                             "resolved_by, resolved_via, resolution_note, "
-                            "created_at, resolved_at FROM review_queue "
+                            "created_at, resolved_at, execution FROM review_queue "
                             "WHERE thread_id=%s",
                             (thread_id,),
                         )
@@ -393,6 +398,7 @@ class ReviewQueue:
                     "resolved_by": r[6], "resolved_via": r[7], "resolution_note": r[8],
                     "created_at": str(r[9]),
                     "resolved_at": str(r[10]) if r[10] else None,
+                    "execution": r[11],
                 }
             except Exception as e:  # noqa: BLE001
                 logging.warning("审核记录查询失败，回退内存：%s", e)
@@ -430,14 +436,14 @@ class ReviewQueue:
                     with conn.cursor() as cur:
                         if tenant is None:
                             cur.execute(
-                                "SELECT thread_id, tenant, score, feedback, draft, created_at "
+                                "SELECT thread_id, tenant, score, feedback, draft, created_at, execution "
                                 "FROM review_queue WHERE status='pending' "
                                 "ORDER BY created_at DESC LIMIT %s",
                                 (int(limit),),
                             )
                         else:
                             cur.execute(
-                                "SELECT thread_id, tenant, score, feedback, draft, created_at "
+                                "SELECT thread_id, tenant, score, feedback, draft, created_at, execution "
                                 "FROM review_queue WHERE status='pending' AND tenant=%s "
                                 "ORDER BY created_at DESC LIMIT %s",
                                 (tenant, int(limit)),
@@ -445,7 +451,7 @@ class ReviewQueue:
                         rows = cur.fetchall()
                 return [{"thread_id": r[0], "tenant": r[1], "score": r[2],
                          "feedback": r[3], "draft": r[4],
-                         "created_at": str(r[5])} for r in rows]
+                         "created_at": str(r[5]), "execution": r[6]} for r in rows]
             except Exception as e:  # noqa: BLE001
                 logging.warning("审核队列查询失败，回退内存：%s", e)
         with self._lock:

@@ -841,8 +841,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(agent_rework_total[30m])) / clamp_min(sum(rate(agent_runs_total[30m])), 0.001)",
-          "legendFormat": "返工率"
+          "expr": "sum by (release) (rate(agent_rework_total[30m])) / sum by (release) (rate(agent_runs_total[30m]))",
+          "legendFormat": "{{release}} 返工率"
         }
       ],
       "fieldConfig": {
@@ -1018,7 +1018,7 @@
       "id": 19,
       "type": "timeseries",
       "title": "agent 输入历史的规模与丢弃量",
-      "description": "裁剪后**实际送进模型**的输入 token 分位数（`agent_history_input_tokens`，含指令），以及每次裁剪平均丢掉的条目数（`agent_history_dropped_items`）。恒定贴着 `AGENT_HISTORY_TOKEN_LIMIT` 是永久保留下的常态；若 P50 也顶到上限、同时上面那条 over_budget 在涨，就该调预算或考虑上摘要。⚠️ 这是**输入**预算，不含工具清单与输出长度。",
+      "description": "触发裁剪时保留的指令与历史条目的估算 token 分位数（`agent_history_input_tokens`），以及每次裁剪平均丢掉的条目数（`agent_history_dropped_items`）。该指标不包含工具、输出格式和生成预留。发送时的窗口预算会额外计入这些开销。",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1224,7 +1224,7 @@
       "id": 23,
       "type": "timeseries",
       "title": "在线答案质量：幻觉率与判定构成",
-      "description": "线上真实流量上跑出来的质量信号 —— **可用性与延迟指标看不见这一类故障**（模型变傻、检索召回变差时，QPS / P95 / 5xx 全都正常）。判据是纯规则（标识符硬判 / 数字只记不判 / 拒答静音），`src/rag/answer_quality.py`，**零模型调用、毫秒级**。⚠️ 需要 `RAG_ONLINE_QUALITY_SAMPLE` > 0（默认 0）才有数据；没开时这三条序列**不存在**而不是 0 ⇒ 面板空白。三条曲线同一个单位（比值）：A 是告警 `OnlineHallucinationDetected` 的原式（30m，> 5% 触发），B 是判定构成 —— **`unknown` 占比过高说明多数回答没有可核标识符，此时 A 的参考价值有限**（先看样本量再看比率，别把 unknown 读成 pass），C 是采样本身失败（非 0 要查 `score_answer` 的异常日志，它被刻意吞掉以免影响作答）。",
+      "description": "线上真实流量上跑出来的质量信号 —— **可用性与延迟指标看不见这一类故障**（模型变傻、检索召回变差时，QPS / P95 / 5xx 全都正常）。判据是纯规则（标识符硬判 / 数字只记不判 / 拒答静音），`src/rag/answer_quality.py`，**零模型调用、毫秒级**。⚠️ 需要 `RAG_ONLINE_QUALITY_SAMPLE` > 0（默认 1%）才有数据；没开时这三条序列**不存在**而不是 0 ⇒ 面板空白。三条曲线同一个单位（比值）：A 按发布展示可判样本中的错误比例（告警另要求至少 20 个可判样本），B 是判定构成 —— **`unknown` 占比过高说明多数回答没有可核标识符，此时 A 的参考价值有限**（先看样本量再看比率，别把 unknown 读成 pass），C 是采样本身失败（非 0 要查 `score_answer` 的异常日志，它被刻意吞掉以免影响作答）。",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -1238,18 +1238,18 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(online_answer_hallucinated_total[30m]) / clamp_min(sum(rate(online_answer_judged_total[30m])), 0.001)",
-          "legendFormat": "幻觉率（30m，与告警同式）"
+          "expr": "sum by (release) (rate(online_answer_hallucinated_total[30m])) / sum by (release) (rate(online_answer_judged_total{verdict=~\"pass|fail\"}[30m]))",
+          "legendFormat": "{{release}} 确定性错误率（30m）"
         },
         {
           "refId": "B",
-          "expr": "sum by (verdict) (rate(online_answer_judged_total[15m])) / clamp_min(sum(rate(online_answer_judged_total[15m])), 0.001)",
-          "legendFormat": "判定占比 {{verdict}}"
+          "expr": "sum by (release, verdict) (rate(online_answer_judged_total[15m])) / on (release) group_left sum by (release) (rate(online_answer_judged_total[15m]))",
+          "legendFormat": "{{release}} 判定占比 {{verdict}}"
         },
         {
           "refId": "C",
-          "expr": "rate(online_quality_sampling_errors_total[15m]) / clamp_min(sum(rate(online_answer_judged_total[15m])), 0.001)",
-          "legendFormat": "采样失败占比（非 0 要看日志）"
+          "expr": "sum by (release) (rate(online_quality_sampling_errors_total[15m])) / (sum by (release) (rate(online_answer_judged_total[15m])) + sum by (release) (rate(online_quality_sampling_errors_total[15m])))",
+          "legendFormat": "{{release}} 采样失败占比"
         }
       ],
       "fieldConfig": {

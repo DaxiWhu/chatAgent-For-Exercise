@@ -89,6 +89,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from agents.stream_events import RawResponsesStreamEvent
@@ -109,8 +110,9 @@ from ..rag import citation_check
 from . import (
     approval,
     budget,
-    compaction,
+    chat_data,
     deadline,
+    delivery_check,
     fallback,
     memory,
     plan,
@@ -118,9 +120,11 @@ from . import (
     retro,
     runtime,
     supplements,
+    table_scope,
     taskswitch,
     toolselect,
 )
+from .history_budget import ContextWindowExceeded, trim_model_input
 
 # ⚠️ 会话后端按**模块**访问（2026-11-06 改）
 #    ~~~~
@@ -140,7 +144,6 @@ from .guards import (
     citation_traceability_guardrail,
     length_guardrail,
 )
-from .history_budget import trim_model_input
 from .hooks import AGENT_HOOKS
 from .specialists import literary_agent
 from .tools import render_slide_deck
@@ -332,8 +335,7 @@ async def model_input_filter(data: Any) -> Any:
     补充排在反思之后：一条来自用户的补充是**要求**，反思结论是**自检提醒**，
     两者同时出现时，让用户的要求落在最后（模型对末尾内容的注意力更强）。
 
-    ⚠️ 注入**不占**预算：它排在预算判定之后，所以输入可能比 ``AGENT_HISTORY_TOKEN_LIMIT``
-    略高一点 —— 那是有意的，一条几十字的提醒远小于"提醒没生效"的代价。
+    注入在历史裁剪之后。Chat Completions 模型发送前会把追加内容和实际工具一起计入窗口预算。
     同样地，**注入也不计入 token 预算的判定**：``budget.check`` 用的是"上一次调用
     已经花掉的量"（``AgentStats`` 的累计，含旁路），不是这次输入的预估值 ——
     它判的是"还该不该继续"，不是"这一条能不能塞下"。
@@ -341,6 +343,25 @@ async def model_input_filter(data: Any) -> Any:
     context = getattr(data, "context", None)
     deadline.check(context)
     budget.check(context)
+    if isinstance(context, TaskContext):
+        data.model_data.input[:] = [
+            item for item in data.model_data.input if not taskswitch.is_hint(item)
+        ]
+        for index, item in enumerate(data.model_data.input):
+            if (not isinstance(item, dict) or item.get("role") != "user"
+                    or not isinstance(item.get("content"), str)
+                    or not chat_data.oversized(item["content"])):
+                continue
+            raw = item["content"]
+            short = context.chat_references.get(raw)
+            if short is None:
+                short = await chat_data.externalize(
+                    raw, session=session_for(context.thread_id), tenant=context.tenant,
+                    owner=context.owner_key, local=context.chat_data,
+                )
+                context.chat_references[raw] = short
+            data.model_data.input[index] = {**item, "content": short}
+        chat_data.compact_tool_results(data.model_data.input, context)
     trimmed = await trim_model_input(data)
     # 长期记忆排在裁剪**之后**、反思**之前**：它是一条稳定前缀（放最前），
     # 但同样不能早于裁剪 —— 否则会被当成"超预算的老历史"裁掉，
@@ -349,6 +370,12 @@ async def model_input_filter(data: Any) -> Any:
         trimmed, context=getattr(trimmed, "context", None) or context)
     injected = await reflection.inject_reflections(
         with_memory, context=getattr(with_memory, "context", None) or context)
+    if isinstance(context, TaskContext):
+        injected.input.extend(
+            {"role": "system", "content": note} for note in context.turn_context_notes
+        )
+        if context.table_scope_note:
+            injected.input.append({"role": "system", "content": context.table_scope_note})
     return _inject_supplements(injected, getattr(injected, "context", None) or context)
 
 
@@ -815,6 +842,24 @@ async def run_agent(
     before_bypass = {k: dict(v) for k, v in stats.bypass_tokens.items()}
 
     context.delivered.clear()
+    if context.thread_id != session_id:
+        context.chat_data.clear()
+        context.chat_references.clear()
+    context.thread_id = session_id
+    context.supplement_cursor = supplements.cursor(session_id)
+    context.data_results.clear()
+    context.data_payloads.clear()
+    context.seen_data_payloads.clear()
+    context.data_result_tokens = 0
+    context.queried_sources.clear()
+    context.required_table_quarter = None
+    context.written_text_assets.clear()
+    context.scoped_totals.clear()
+    context.required_table_sources.clear()
+    context.table_scope_note = ""
+    context.table_scope_question = ""
+    context.turn_context_notes.clear()
+    context.step_history_ref = ""
     if resume is not None:
         # 接着跑：输入是"那次被打断的运行现场"，不是新一轮的用户输入。
         # ⚠️ **不接会话** —— 历史已经在现场里了；再接一次会把同一段历史喂两遍，
@@ -831,10 +876,24 @@ async def run_agent(
         #   （`context_override`），计划不搬过来的话，模型一回来就"没有计划"，
         #   交付时的完成度提醒与 finish_step 会**静默失效** —— 那种失败没有任何
         #   报错，只有"提醒怎么不出现了"这种要读代码才能发现的现象。
+        carried = approval.carried_context(resume.snapshot)
         if context.plan is None:
-            context.plan = plan.restore(approval.carried_plan(resume.snapshot))
+            context.plan = plan.restore(carried.get("plan"))
+        context.goal = str(carried.get("goal") or context.goal)
+        context.queried_sources.update(carried.get("queried_sources") or ())
+        context.required_table_sources.update(carried.get("required_table_sources") or ())
+        context.required_table_quarter = carried.get("required_table_quarter")
+        context.written_text_assets.update(Path(path) for path in carried.get("written_text_assets", ()))
+        context.scoped_totals.update(carried.get("scoped_totals", ()))
+        context.table_scope_note = str(carried.get("table_scope_note") or "")
+        context.steps.restore(carried.get("steps") or [])
     else:
         session = session_for(session_id)
+        if (append_prompt or session is None) and not context.human_feedback:
+            prompt = await chat_data.externalize(
+                prompt, session=session, tenant=context.tenant, owner=context.owner_key,
+                local=context.chat_data,
+            )
         run_input = _build_input_items(prompt, context, session, append_prompt)
         # ★ 多轮任务切换（2026-12-05）：用户中途换了需求时，模型会继续按上一轮的目标
         #   收尾（甚至补完旧计划剩下的步骤）—— 没有任何报错。这里只插一句"看起来换了
@@ -847,20 +906,29 @@ async def run_agent(
             except Exception as e:  # noqa: BLE001  提示失败不该打挂整轮
                 logging.debug("任务切换检测失败（已忽略）：%s", e)
                 hint = ""
-            if hint:
-                run_input = [*run_input, {"role": "system", "content": hint}]
-        # ★ 任务执行中补充：水位必须在 run **开始之前**定格。
-        # 现取的话，注入口每次模型调用都会把"调用之前的所有补充"当成新的，
-        # 同一条要求会在每一轮被重复拼进去（表现成"模型突然反复强调一句补充"）。
-        # ⚠️ 恢复（``resume``）那条分支刻意不设：它的输入是"被打断的运行现场"，
-        # 现场里已经含当时的会话历史，再叠一条增量会让"模型看到的内容"与
-        # "那次运行实际收到的"对不上，排查时无从复现。
-        context.thread_id = session_id
-        context.supplement_cursor = supplements.cursor(session_id)
+            try:
+                continued_table = await table_scope.apply(session, context, prompt, switched=bool(hint))
+            except Exception:  # noqa: BLE001
+                logging.debug("查表状态暂不可用，使用原始对话", exc_info=True)
+                continued_table = False
+            if hint and not continued_table:
+                context.turn_context_notes.append(hint)
         # 目标在**运行开始时**定格：反思闸门要拿它判"还在不在解题"，而它跑在后台、
         # 只能读上下文 —— 现读的话拿到的是"已经跑了几步之后"的上下文，与判据同源
         # 就没意义了（它必须与"这一步为什么被做"对齐，不是与被判的那一刻对齐）。
         context.goal = _goal_of(prompt, context)
+        if context.table_scope_question:
+            question = context.table_scope_question
+            if session is not None:
+                try:
+                    await asyncio.wait_for(
+                        session.add_items([*run_input, {"role": "assistant", "content": question}]),
+                        timeout=session_module._op_timeout(),
+                    )
+                except Exception:  # noqa: BLE001  澄清仍然可以正常返回
+                    logging.debug("保存查表澄清失败", exc_info=True)
+            return TaskOutcome(answer=question, attempts=1, final_agent=agent.name,
+                               passed=True, exit_reason="unreviewed")
         # ★ 检索式动态加载（2026-12-05）：按本轮目标裁剪要暴露的工具清单。
         #   放在**这里**（运行开始、目标定格之后）而不是 ``frontline`` 的模块级单例上：
         #   那是进程内共享对象，原地改 ``.tools`` 会让这一次裁剪泄漏到下一轮，而且
@@ -891,10 +959,26 @@ async def run_agent(
     #: 本次运行结束时停在哪个 agent。空 = run 没跑到底 ⇒ 调用方保持 state 原值不变。
     ended_on = ""
 
+    limit = budget.run_budget()
+    request_budget_scope = budget.request_budget.set(
+        budget.RequestBudget(limit, budget.used_of(context)) if limit else None
+    )
+    async def _check_delivery(candidate: Any) -> tuple[str, str] | None:
+        if approval.requests_from(candidate):
+            return None
+        text = str(context.delivered.get("delivery") or getattr(candidate, "final_output", "") or "")
+        issue = delivery_check.issue(context, check_plan=reflection.guard_enabled(), answer=text)
+        if issue or context.delivered.get("delivery"):
+            return issue
+        return await reflection.final_issue(context, text)
+
     try:
         async def _invoke_once() -> Any:
             """跑一次 run。抽成函数是为了让溢出兜底能**原样再跑一次**。"""
-            if on_text is None:
+            if (on_text is None or reflection.guard_enabled()
+                    or context.required_table_sources
+                    or delivery_check.requested_text_assets(context.goal)
+                    or delivery_check.requested_sources(context.goal)):
                 return await Runner.run(
                     agent,
                     run_input,
@@ -919,25 +1003,30 @@ async def run_agent(
                 on_text=on_text,
             )
 
-        try:
-            result = await _invoke_once()
-        except Exception as exc:  # noqa: BLE001  只为识别"上下文超了"
-            # 溢出兜底（对应 DSH 的 ``maxOverflowRetries``）：模型已经明确拒了，
-            # 再拿一个可能同样算错的预算去商量没有意义 —— 直接**只留最后一轮**压一次。
-            #
-            # ⚠️ 只在**非流式**重试。流式下前面推给客户端的正文已经出去了，
-            # 重跑会把同一段再推一遍 —— 用户看到重复内容，比"这一轮失败"更糟。
-            # 流式这条缺口是**已知**的，处置是记指标（能看到它真发生过），
-            # 而不是假装已经覆盖。
-            if (on_text is not None or session is None or not session_id
-                    or not compaction.is_context_overflow(exc)):
-                raise
-            observability.counter("agent_context_overflow_total", action="compact_retry")
-            logging.warning("模型报上下文超限 ⇒ 强制压一次历史后重试（只重试一次）")
-            await compaction.compact_session_history(
-                session_id, session=session, force=True,
-                owner_key=str(getattr(context, "owner_key", "") or ""))
-            result = await _invoke_once()
+        result = await _invoke_once()
+        finding = await _check_delivery(result)
+        if (finding and stats.model_calls - before[0] < max_turns
+                and (finding[0] != "off_track_delivery" or reflection.delivery_review_available(context))):
+            remaining_turns = max(1, max_turns - (stats.model_calls - before[0]))
+            context.delivered.pop("delivery", None)
+            context.delivered.pop("delivery_reviewed", None)
+            correction = {"role": "user", "content": "交付检查：" + finding[1]}
+            correction_input = [correction] if session is not None else [*result.to_input_list(), correction]
+            result = await Runner.run(
+                agent, correction_input, context=context, run_config=run_config,
+                max_turns=remaining_turns, hooks=AGENT_HOOKS, session=session,
+            )
+            finding = await _check_delivery(result)
+        if finding:
+            if finding[0] == "off_track_delivery":
+                fallback_draft = str(getattr(result, "final_output", "") or "")
+                context.reflection.kinds["off_track"] = 1
+            context.delivered.pop("delivery", None)
+            context.delivered.pop("delivery_reviewed", None)
+            result = None
+            exit_reason = finding[0]
+    except ContextWindowExceeded:
+        exit_reason = "context_window"
     except OutputGuardrailTripwireTriggered as exc:
         # 出口护栏拦下的输出**不会**成为交付物 —— 官方语义：被拒的候选输出不落库。
         # ⚠️ 但那段产出要"救回来存档"：转人工时它作为草稿带给审核人（见 fallback_draft）。
@@ -970,6 +1059,8 @@ async def run_agent(
         logging.exception("agent 链路执行异常")
         exit_reason = "error"
         error_kind = f"{type(e).__name__}: {e}"
+    finally:
+        budget.request_budget.reset(request_budget_scope)
 
     # 工具审批（加固阶段三）：模型请求了一个**高危动作**，这一轮就地停下来等人点头。
     #
@@ -1082,12 +1173,17 @@ async def run_agent(
     # 有疑点但不确凿，交给人工复核比丢给用户一句空话好。
     # 被护栏拦下的不给（那是确凿的坏产出）；转交的也不给（那一段内容压根不是给用户看的）。
     #
-    # ⚠️ ``token_budget`` **不在这里**（2026-10-21 明确）：它在注入口抛出 ⇒ ``result``
-    # 是 None ⇒ ``answer`` 本来就是空串，放行等于写一句永远不生效的代码。它必然落到
-    # 判定表第⑤行（failed + token_budget），那是对的：这次运行确实没有收口。
-    # 流式下客户端已经收到的增量由接口层按既有口径下发（与超时中断同一条路），
-    # 不在这里伪造一份"交付物"。
     deliverable = answer if passed or exit_reason == "max_turns" else ""
+    if not deliverable:
+        deliverable = fallback.recorded_partial(context, exit_reason)
+    if (getattr(context, "plan", None) is not None
+            or getattr(context.reflection, "kinds", {}).get("off_track")
+            or exit_reason in ("input_guardrail", "output_guardrail", "awaiting_approval")):
+        try:
+            history_session = session if session is not None else session_for(session_id) if session_id else None
+            context.step_history_ref = await chat_data.save_step_history(history_session, context, exit_reason)
+        except Exception:  # noqa: BLE001
+            logging.warning("会话执行记录保存失败", exc_info=True)
 
     # 兜底判定（第 5 步）：**转交**那一步不进表 —— 它没有交付物，拿它进表会让每一次
     # 正常转交都落进"没有可交付的答复"那一行（转交是常态，不是出问题）。

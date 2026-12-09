@@ -23,16 +23,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import time
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
 from openai import AsyncOpenAI
 
 from .. import observability
+from ..envutil import env_int
+from . import budget as run_budget, history_budget
+
+_request_reservations: ContextVar[list[int] | None] = ContextVar(
+    "agent_model_request_reservations", default=None
+)
 
 try:  # 官方把实现放在子模块，顶层导出名在不同版本间调整过
     from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
@@ -135,6 +144,84 @@ def _rebind_structured_output(args: tuple, kwargs: dict, *, instructions: Any, s
     return tuple(args), kwargs
 
 
+def _request_overhead(settings, tools, schema, handoffs):
+    from agents.models.chatcmpl_converter import Converter
+
+    extra = dict(settings.extra_args or {})
+    if isinstance(settings.extra_body, Mapping):
+        extra.update(settings.extra_body)
+    output_tokens = extra.get("max_completion_tokens")
+    if output_tokens is None:
+        output_tokens = extra.get("max_tokens", settings.max_tokens)
+    if not isinstance(output_tokens, int) or output_tokens <= 0:
+        output_tokens = env_int("AGENT_OUTPUT_RESERVE_TOKENS", 4096, lo=0)
+
+    definitions = [Converter.tool_to_openai(tool) for tool in tools]
+    definitions.extend(Converter.convert_handoff_tool(handoff) for handoff in handoffs)
+    metadata: dict[str, Any] = {}
+    if definitions:
+        metadata["tools"] = definitions
+    if schema is not None and not schema.is_plain_text():
+        metadata["response_format"] = Converter.convert_response_format(schema)
+    elif "response_format" in extra:
+        metadata["response_format"] = extra["response_format"]
+    overhead = history_budget.count_tokens(json.dumps(metadata, ensure_ascii=False)) if metadata else 0
+    return overhead, output_tokens
+
+
+def _fit_request_input(instructions, input, settings, tools, schema, handoffs, budget,
+                       *, required_only=False):
+    """使用与 SDK 请求构造相同的工具和输出格式序列化。"""
+    from agents.run_config import ModelInputData
+
+    overhead, output_tokens = _request_overhead(settings, tools, schema, handoffs)
+
+    items = [{"role": "user", "content": input}] if isinstance(input, str) else input
+    fitted = history_budget.trim_to_budget(
+        ModelInputData(instructions=instructions, input=items),
+        budget, reserved_tokens=overhead + output_tokens, keep_appended=True,
+        strict=True, required_only=required_only,
+    )
+    return input if fitted.input is items else fitted.input
+
+
+def _reserve_request(instructions, input, settings, tools, schema, handoffs):
+    ledger = run_budget.request_budget.get()
+    reservations = _request_reservations.get()
+    if ledger is None or reservations is None:
+        return settings
+    overhead, output_limit = _request_overhead(settings, tools, schema, handoffs)
+    items = [{"role": "user", "content": input}] if isinstance(input, str) else input
+    input_tokens = overhead + history_budget.count_tokens(
+        json.dumps(items, ensure_ascii=False)
+    ) + history_budget.count_tokens(instructions or "")
+    reservation, output = ledger.reserve(input_tokens, max(1, output_limit))
+    reservations.append(reservation)
+    extra_args = dict(settings.extra_args or {})
+    extra_body = dict(settings.extra_body or {}) if isinstance(settings.extra_body, Mapping) else settings.extra_body
+    uses_completion_limit = any(
+        isinstance(extra, dict) and "max_completion_tokens" in extra
+        for extra in (extra_args, extra_body)
+    )
+    for extra in (extra_args, extra_body):
+        if isinstance(extra, dict):
+            if uses_completion_limit:
+                extra.pop("max_tokens", None)
+            for field in ("max_tokens", "max_completion_tokens"):
+                if field in extra:
+                    extra[field] = output
+    return replace(settings, max_tokens=None if uses_completion_limit else output,
+                   extra_args=extra_args, extra_body=extra_body)
+
+
+def _settle_requests(reservations: list[int], usage: Any) -> None:
+    ledger = run_budget.request_budget.get()
+    if ledger is not None and reservations:
+        for reservation in reservations[:-1]:
+            ledger.settle(reservation, None)
+        ledger.settle(reservations[-1], usage)
+
+
 class TimedChatCompletionsModel(OpenAIChatCompletionsModel):
     """给官方模型的每次调用计时、计失败（其余行为逐一继承）。
 
@@ -218,17 +305,67 @@ class TimedChatCompletionsModel(OpenAIChatCompletionsModel):
             args, kwargs, instructions=merged, schema=None, settings=new_settings
         )
 
+    async def _fetch_response(self, system_instructions, input, model_settings, tools,
+                              output_schema, handoffs, *args, **kwargs):
+        # 流式和非流式共享这个口子，此时 SDK 已经选好工具、交接和输出格式。
+        budget = history_budget.history_token_limit()
+        if budget is not None:
+            input = await asyncio.to_thread(
+                _fit_request_input, system_instructions, input, model_settings,
+                tools, output_schema, handoffs, budget,
+            )
+        try:
+            return await super()._fetch_response(
+                system_instructions, input,
+                _reserve_request(system_instructions, input, model_settings, tools, output_schema, handoffs),
+                tools, output_schema,
+                handoffs, *args, **kwargs,
+            )
+        except Exception as exc:
+            from .compaction import is_context_overflow
+
+            if not is_context_overflow(exc):
+                raise
+            observability.counter("agent_context_overflow_total", action="provider_rejected")
+            if budget is None:
+                raise history_budget.ContextWindowExceeded() from exc
+            smaller = await asyncio.to_thread(
+                _fit_request_input, system_instructions, input, model_settings,
+                tools, output_schema, handoffs, budget, required_only=True,
+            )
+            if smaller == input:
+                raise history_budget.ContextWindowExceeded() from exc
+        # 重试单次 HTTP 请求，此时尚未把任何流式正文交给 Runner。
+        observability.counter("agent_context_overflow_total", action="request_retry")
+        try:
+            return await super()._fetch_response(
+                system_instructions, smaller,
+                _reserve_request(system_instructions, smaller, model_settings, tools, output_schema, handoffs),
+                tools, output_schema,
+                handoffs, *args, **kwargs,
+            )
+        except Exception as exc:
+            if is_context_overflow(exc):
+                raise history_budget.ContextWindowExceeded() from exc
+            raise
+
     async def get_response(self, *args, **kwargs):
         """非流式调用：包住整次请求。"""
         args, kwargs = self._degrade_structured_output(args, kwargs)
         t0 = time.perf_counter()
+        reservations: list[int] = []
+        scope = _request_reservations.set(reservations)
+        response = None
         try:
-            return await super().get_response(*args, **kwargs)
+            response = await super().get_response(*args, **kwargs)
+            return response
         except Exception:
             observability.counter("llm_call_errors_total",
                                   stage="step_get", via="agent")
             raise
         finally:
+            _settle_requests(reservations, getattr(response, "usage", None))
+            _request_reservations.reset(scope)
             # 失败也记耗时：超时型故障的耗时正是要看的那个数。
             observability.histogram("llm_call_duration_seconds",
                                     time.perf_counter() - t0,
@@ -242,14 +379,21 @@ class TimedChatCompletionsModel(OpenAIChatCompletionsModel):
         """
         args, kwargs = self._degrade_structured_output(args, kwargs)
         t0 = time.perf_counter()
+        reservations: list[int] = []
+        scope = _request_reservations.set(reservations)
+        usage = None
         try:
             async for event in super().stream_response(*args, **kwargs):
+                if getattr(event, "type", None) == "response.completed":
+                    usage = getattr(getattr(event, "response", None), "usage", None)
                 yield event
         except Exception:
             observability.counter("llm_call_errors_total",
                                   stage="step_stream", via="agent")
             raise
         finally:
+            _settle_requests(reservations, usage)
+            _request_reservations.reset(scope)
             observability.histogram("llm_call_duration_seconds",
                                     time.perf_counter() - t0,
                                     stage="step_stream", via="agent")

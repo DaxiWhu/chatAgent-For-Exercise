@@ -163,7 +163,8 @@ def test_frontline_topology_is_exactly_what_the_design_claims():
                      "review_draft", "save_text_asset", "deliver",
                      "get_current_time", "calculate", "list_assets", "read_asset",
                      "remember", "forget", "recall_memory",
-                     "update_plan", "finish_step"}
+                     "update_plan", "finish_step", "list_data", "query_asset", "read_history",
+                     "query_chat_data", "query_tables"}
     assert frontline_agent.output_type is None
     assert [h.name for h in frontline_agent.handoffs or []] == ["literary_writer"]
 
@@ -852,6 +853,7 @@ def test_handoff_happens_inside_a_single_run(tmp_path):
     assert ctx.stats.agents == ["frontline_agent", "literary_writer"]
     assert ctx.stats.handoffs == [("frontline_agent", "literary_writer")]
     assert len(model.calls) == 2, "交接又多跑了一次运行 ⇒ 作品被生成两遍"
+    assert {"query_chat_data", "read_history"} <= model.tool_names(1)
 
 
 def test_literary_run_sees_the_citations_the_frontline_collected(tmp_path):

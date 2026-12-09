@@ -406,7 +406,7 @@ def session_for(session_id: str) -> Any:
     return built
 
 
-async def load_items(session_id: str) -> list[Any]:
+async def load_items(session_id: str, *, context_only: bool = False) -> list[Any]:
     """读某个会话的历史条目（官方 ``Session.get_items``）；失败返回空列表。
 
     为什么需要它：``GET /v1/sessions/{id}`` 要回答"这条会话说过什么"。这份历史
@@ -427,7 +427,8 @@ async def load_items(session_id: str) -> list[Any]:
     try:
         # 兜底超时，与 `connect_timeout` 分工不同：驱动能自己超时的时候用不上它，
         # 驱动**不返回**的时候只有它能救（实测连一个死端口，20 秒后仍停在 select）。
-        items = await asyncio.wait_for(session.get_items(), timeout)
+        read = session.get_items if context_only else getattr(session, "get_transcript", session.get_items)
+        items = await asyncio.wait_for(read(), timeout)
     except TimeoutError:
         _note_failure(TimeoutError(f"读会话历史超过 {timeout:.0f}s 未返回"))
         _drop_engine()

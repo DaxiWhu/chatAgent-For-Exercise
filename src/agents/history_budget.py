@@ -15,7 +15,7 @@
        ↓ 压完还超？
     ② 本模块的硬截断 —— 从最老的开始**丢**
        ↓ 丢到只剩本轮一条还超？
-    ③ 既有兜底：照发，由模型侧判定（``agent_history_over_budget_total``）
+    ③ 保留必需内容，由模型发送层拒绝装不下的请求。
 
 顺序不能反：压缩**有成本**（要调一次模型），不能在"明明丢几条就够"的时候也去调；
 而硬截断是**确定性**的、兜底不会失效。反过来（先丢再压）等于把该被摘要的内容先丢了。
@@ -45,9 +45,8 @@
 ------------------------
 1. **只裁历史，绝不裁本轮新输入**：最后一个条目永远保留。裁掉它 = 模型连用户刚说的
    话都看不到，而请求照常成功 —— 最难发现的一种坏。
-2. **预算算的是"指令 + 输入条目"的合计**：``ModelInputData`` 就只有这两部分。
-   ⚠️ **工具清单不在里面**（它在 ``tools`` 形参上，本口子看不到）⇒ 这是
-   "**输入预算**"，不是"整个窗口的账本"：必须给工具表和输出长度留出余量。
+2. 运行钩子按指令和输入条目做压缩与裁剪；模型发送前用实际工具、输出格式和生成预留
+   再校准一次。SDK 的运行钩子没有这些请求字段。
 3. **裁完必须清孤儿**：从最老的开始丢，会把 ``function_call`` 和它的
    ``function_call_output`` 拆散，回灌会被接口拒。这一步**委托官方实现**
    （``agents.run_internal.items.drop_orphan_function_calls``），不自己写一套 ——
@@ -65,7 +64,7 @@
    而最后一条通常是**最新的工具返回**，不是目标本身。目标在列表最前面 —— 恰好是
    "从最老开始丢"第一批被丢的。所以另钉三个锚点：最后一条用户条目（本轮该做什么）、
    **第一条用户条目**（这件事一开始要做什么）、开头的 system 摘要。
-   它们不参与预算判断（超了也留）。代价是保留段不再连续，见 ``_trim_sync`` 的说明。
+   先为它们占用的空间记账（超了也留）。保留段可以不连续。
    ⚠️ 两个用户锚点是**一对**：压过一次之后"最初"由摘要代表（第 3 条），第一条 user
    管的是**还没被压过**的那段；只钉末条会漏掉"整件事一开始要做什么"。
 
@@ -99,6 +98,7 @@ import os
 from typing import Any
 
 from .. import observability
+from ..envutil import env_int
 
 __all__ = [
     "count_tokens",
@@ -108,9 +108,7 @@ __all__ = [
     "warmup_tokenizer",
 ]
 
-#: 默认预算（token）。**这是输入预算，不是整个窗口** —— 见模块 docstring 第 2 条。
-#: 取值必须留出"工具表 + 输出长度"的余量；``0`` / 负数 ⇒ 不限制（不推荐：
-#: 输入随轮次线性上涨，且必然在某轮撞上窗口）。
+#: 默认窗口预算（token）；``0`` / 负数关闭本地裁剪。
 _DEFAULT_TOKEN_LIMIT = 100_000
 
 _encoder: Any = None
@@ -120,21 +118,24 @@ _encoder_failed = False
 _failure_logged = False
 
 
+class ContextWindowExceeded(Exception):
+    """The mandatory request content cannot fit in the model window."""
+
+
 def history_token_limit() -> int | None:
-    """送进模型的输入预算（token）；``None`` = 不限制。"""
+    """本地窗口预算（token）；``None`` = 不限制。"""
     raw = (os.getenv("AGENT_HISTORY_TOKEN_LIMIT", "") or "").strip()
-    if not raw:
-        return _DEFAULT_TOKEN_LIMIT
     try:
-        n = int(raw)
+        n = int(raw) if raw else _DEFAULT_TOKEN_LIMIT
     except ValueError:
         logging.warning(
             "AGENT_HISTORY_TOKEN_LIMIT 不是整数（= %r），改用默认值 %d",
             raw,
             _DEFAULT_TOKEN_LIMIT,
         )
-        return _DEFAULT_TOKEN_LIMIT
-    return n if n > 0 else None
+        n = _DEFAULT_TOKEN_LIMIT
+    window = env_int("AGENT_MODEL_CONTEXT_WINDOW", 0, lo=0)
+    return min(n, window or n) if n > 0 else None
 
 
 def _encoder_or_none() -> Any:
@@ -161,7 +162,7 @@ def count_tokens(text: str) -> int:
     enc = _encoder_or_none()
     if enc is None:
         return max(1, len(text))
-    return len(enc.encode(text))
+    return len(enc.encode_ordinary(text))
 
 
 def _item_tokens(item: Any) -> int:
@@ -377,13 +378,40 @@ def _trim_sync(data: Any) -> Any:
     budget = history_token_limit()
     if budget is None:
         return model_data
+    return trim_to_budget(model_data, budget)
+
+
+def trim_to_budget(model_data: Any, budget: int, *, reserved_tokens: int = 0,
+                   keep_appended: bool = False, strict: bool = False,
+                   required_only: bool = False) -> Any:
+    """先计固定开销和必保条目，再用余量保留最近的历史。"""
+    from agents.run_config import ModelInputData
 
     items = list(model_data.input or [])
     if not items:
+        total = reserved_tokens + count_tokens(model_data.instructions or "")
+        if total > budget:
+            _note_over_budget(total, budget, 0)
+            if strict:
+                raise ContextWindowExceeded()
         return model_data
 
     try:
         anchors: set[int] = {len(items) - 1}
+        end = len(items)
+        if keep_appended:
+            from .supplements import PREFIX
+
+            # 发送前再裁时，保住执行中的补充、反思及它们前面的最新条目。
+            for index in range(len(items) - 1, -1, -1):
+                item = items[index]
+                content = item.get("content") if isinstance(item, dict) else None
+                anchors.add(index)
+                if not is_system_item(item) and not (
+                    is_user_item(item) and isinstance(content, str) and content.startswith(PREFIX)
+                ):
+                    end = index + 1
+                    break
         # 开头的 system 摘要：压缩刚从最前面放的，钉住它。
         # ⚠️ 判据必须**排除记忆块**（2026-11-04）：``project_history`` 会摆
         # 「摘要 + 记忆块 + 尾部」，但记忆块也可能就在第 0 条（老会话里它写在最前）。
@@ -393,7 +421,7 @@ def _trim_sync(data: Any) -> Any:
         if is_system_item(items[0]) and not is_memory_item(items[0]):
             anchors.add(0)
         # 最后一条用户条目 = 本轮的目标。找不到时（纯工具续跑）只有一个末条锚点。
-        for index in range(len(items) - 1, -1, -1):
+        for index in range(end - 1, -1, -1):
             if is_user_item(items[index]):
                 anchors.add(index)
                 break
@@ -415,37 +443,54 @@ def _trim_sync(data: Any) -> Any:
             if is_memory_item(items[index]):
                 anchors.add(index)
                 break
+        # 最新工具结果和对应的调用一起保留，避免恢复请求丢掉已完成的工具步骤。
+        latest = items[end - 1]
+        if isinstance(latest, dict) and latest.get("type") == "function_call_output":
+            calls = set()
+            for index in range(end - 1, -1, -1):
+                item = items[index]
+                if not isinstance(item, dict) or item.get("type") != "function_call_output":
+                    break
+                call_id = item.get("call_id")
+                if call_id:
+                    calls.add(call_id)
+                    anchors.add(index)
+            for index in range(index, -1, -1):
+                item = items[index]
+                if isinstance(item, dict) and item.get("type") == "function_call":
+                    call_id = item.get("call_id")
+                    if call_id in calls:
+                        anchors.add(index)
+                        calls.remove(call_id)
+                if not calls:
+                    break
 
         # 从**最新往最老**累加，一旦"再加上这条就超预算"立刻停 —— 更老的条目
         # 必定被丢，量它们纯属浪费（口径 4，也是开销上界的来源）。
-        # ⚠️ 锚点不参与这个判断：它们是"就算超了也要留"的那几条。
-        keep: set[int] = set()
-        total = count_tokens(model_data.instructions or "")
-        for i in range(len(items) - 1, -1, -1):
+        keep = set(anchors)
+        total = reserved_tokens + count_tokens(model_data.instructions or "")
+        total += sum(_item_tokens(items[i]) for i in anchors)
+        for i in reversed(range(len(items))):
+            if required_only:
+                break
+            if i in anchors:
+                continue
             cost = _item_tokens(items[i])
-            # 最后一条是本轮新输入，无条件保留（口径 1）：连它都不留下的结果
-            # 是"模型看不到用户刚说的话"，而请求照常 200。
-            if i not in anchors and i < len(items) - 1 and total + cost > budget:
+            if total + cost > budget:
                 break
             keep.add(i)
             total += cost
-
-        # 比停点更老的锚点（例如最前面那条摘要）补回来 —— 它们不在 keep 里
-        # 是因为循环已经停了，不是因为预算允许丢它们。
-        for i in sorted(anchors):
-            if i in keep:
-                continue
-            keep.add(i)
-            total += _item_tokens(items[i])
 
         dropped = len(items) - len(keep)
         # "剩下的全是锚点、却还超预算" = 再怎么裁也没得裁了。这个判据要在**两个**
         # 出口上都判：`dropped == 0` 时（输入本身就只有锚点）同样该报，否则最极端的
         # 那一种情形反而最安静。
-        over = total > budget and keep == anchors
+        over = total > budget
         if dropped <= 0:
             if over:
                 _note_over_budget(total, budget, len(anchors))
+                if strict:
+                    raise ContextWindowExceeded()
             return model_data  # 没超预算
 
         kept = [items[i] for i in sorted(keep)]
@@ -460,18 +505,23 @@ def _trim_sync(data: Any) -> Any:
         kept = drop_orphan_function_calls(
             kept, output_pruning_indexes=set(range(len(kept)))
         )
-    except Exception as e:  # noqa: BLE001  预算算不出来不该让整轮失败
+    except ContextWindowExceeded:
+        raise
+    except Exception as e:  # noqa: BLE001
         _note_failure(e)
+        if strict:
+            raise
         return model_data
 
     observability.counter("agent_history_trimmed_total")
     observability.histogram("agent_history_dropped_items", dropped)
-    observability.histogram("agent_history_input_tokens", total)
+    observability.histogram("agent_history_input_tokens", total - reserved_tokens)
 
     if over:
-        # 只剩锚点仍超额：**不再继续裁**（裁掉它们等于模型看不见目标、也看不见
-        # 刚说的话），交给模型侧判定。这条告警指向配置：预算偏小，或单条输入过长。
+        # 必保内容超限时保留诊断；发送层拒绝这次请求。
         _note_over_budget(total, budget, len(anchors))
+        if strict:
+            raise ContextWindowExceeded()
 
     return ModelInputData(input=kept, instructions=model_data.instructions)
 
@@ -481,8 +531,7 @@ def _note_over_budget(total: int, budget: int, anchor_count: int) -> None:
     observability.counter("agent_history_over_budget_total")
     logging.warning(
         "跨轮历史预算不足：已裁到只剩 %d 条锚点（约 %d token）仍超过预算 %d ⇒ "
-        "本轮照常发出，由模型侧判定。若频繁出现，请调大 AGENT_HISTORY_TOKEN_LIMIT "
-        "或检查单条输入为何这么长。",
+        "请检查用户输入、工具开销及模型窗口配置。",
         anchor_count,
         total,
         budget,

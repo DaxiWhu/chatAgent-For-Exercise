@@ -283,6 +283,18 @@ def _context_payload(ctx: Any) -> dict:
         # ``context_override``），不搬过去的话模型一回来就"没有计划"，
         # 交付时的完成度提醒与 ``finish_step`` 会静默失效。
         "plan": _plan_payload(ctx),
+        "goal": getattr(ctx, "goal", "") or "",
+        "queried_sources": sorted(getattr(ctx, "queried_sources", ()) or ()),
+        "required_table_sources": sorted(getattr(ctx, "required_table_sources", ()) or ()),
+        "required_table_quarter": getattr(ctx, "required_table_quarter", None),
+        "written_text_assets": sorted(str(path) for path in getattr(ctx, "written_text_assets", ()) or ()),
+        "scoped_totals": sorted(getattr(ctx, "scoped_totals", ()) or ()),
+        "table_scope_note": getattr(ctx, "table_scope_note", "") or "",
+        "steps": [
+            {**step.as_dict(), "plan_key": step.plan_key, "result_key": step.result_key}
+            for step in getattr(getattr(ctx, "steps", None), "steps", ())
+            if step.settled
+        ],
     }
 
 
@@ -300,22 +312,22 @@ def _plan_payload(ctx: Any) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def carried_plan(snapshot_json: str) -> dict | None:
-    """从运行现场里取出当时那份计划（``_context_payload`` 写进去的那份）。
-
-    结构是官方 ``RunState.to_dict()`` 的固定形状：``context.context.plan``。
-    读不到（旧现场、坏 JSON、字段被删）一律返回 ``None`` —— 调用方按"没有计划"处理。
-    """
+def carried_context(snapshot_json: str) -> dict:
     try:
         data = json.loads(snapshot_json)
     except (TypeError, ValueError):
-        return None
+        return {}
     node: Any = data
-    for key in ("context", "context", "plan"):
+    for key in ("context", "context"):
         if not isinstance(node, dict):
-            return None
+            return {}
         node = node.get(key)
-    return node if isinstance(node, dict) else None
+    return node if isinstance(node, dict) else {}
+
+
+def carried_plan(snapshot_json: str) -> dict | None:
+    value = carried_context(snapshot_json).get("plan")
+    return value if isinstance(value, dict) else None
 
 
 async def restore(

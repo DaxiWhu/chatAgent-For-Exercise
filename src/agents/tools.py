@@ -22,13 +22,16 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import functools
+import hashlib
 import inspect
 import json
 import logging
 import math
 import operator
 import re
+import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -45,17 +48,20 @@ from ..rag.retrieval import build_citations
 from . import (
     approval,
     assetquery,
+    chat_data,
     claims,
     memory,
     memory_digest,
     plan,
     planreview,
     policy,
+    tablequery,
     workspace,
 )
 from .context import TaskContext
-from .steps import ToolContractError, steps_enabled, tool_error_handler
-from .toolpool import run_tool_step
+from .steps import ToolContractError, check_plan_attempt, plan_step_key, steps_enabled, tool_error_handler
+from .delivery_check import required_quarter, scoped_total, source_path
+from .toolpool import result_max_chars, run_tool_step
 
 __all__ = [
     "calculate",
@@ -67,6 +73,7 @@ __all__ = [
     "kb_search",
     "list_assets",
     "read_asset",
+    "read_history",
     "recall_memory",
     "remember",
     "render_deck",
@@ -80,6 +87,7 @@ DEFAULT_TOP_K = env_int("AGENT_KB_TOP_K", 3, lo=1)
 单轮不必更大。"""
 
 _SLUG_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff_-]+")
+_DATA_OUTPUT_LOCK = threading.RLock()
 
 
 def _safe_name(name: str, fallback: str) -> str:
@@ -197,12 +205,71 @@ def _isolated(tool: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
             # 能力准入放最前面：它不需要上下文、也不占线程，而且必须在**任何**
             # 参数解析/落盘之前 —— 未登记的工具不该有机会碰到半行代码。
             policy.check(tool)
+            if args:
+                check_plan_attempt(getattr(args[0], "context", None), tool,
+                                   getattr(args[0], "tool_call_id", ""))
             _reject_extra_args(tool, fn, args[0] if args else None)
-            return await run_tool_step(fn, *args, tool=tool, **kwargs)
+            result = await run_tool_step(fn, *args, tool=tool, **kwargs)
+            if tool in ("query_asset", "query_tables", "read_asset") and args:
+                output = _data_result(args[0], tool, result)
+                context = getattr(args[0], "context", None)
+                if (isinstance(context, TaskContext) and tool in ("query_asset", "query_tables")
+                        and not output.startswith(_DATA_RESULT_LIMITED)):
+                    params = inspect.signature(fn).bind(*args, **kwargs)
+                    params.apply_defaults()
+                    fields = params.arguments
+                    if tool == "query_tables":
+                        paths, op = fields["paths"], "sql"
+                    elif fields["op"].strip().lower() in ("stats", "group", "sql"):
+                        paths, op = [fields["path"]], fields["op"].strip().lower()
+                    else:
+                        return output
+                    context.queried_sources.update(source_path(path) for path in paths)
+                    if required_quarter(context, paths) is not None:
+                        total = scoped_total(context.goal, result, op)
+                        if total is not None:
+                            context.scoped_totals.add(total)
+                return output
+            return result
 
         return inner
 
     return wrap
+
+
+_DATA_RESULT_LIMITED = "本次任务的数据回读额度不足。请缩小选择范围或先在服务端聚合，再读取小结果。"
+
+
+def _data_result(ctx, tool: str, result: str) -> str:
+    from .history_budget import count_tokens
+
+    context = ctx.context
+    limit = env_int("AGENT_DATA_RESULT_TOKEN_BUDGET", 12000, lo=0)
+    if not limit or not isinstance(context, TaskContext):
+        return result
+    arguments = getattr(ctx, "tool_arguments", "") or ""
+    if arguments:
+        try:
+            arguments = json.dumps(json.loads(arguments), sort_keys=True, ensure_ascii=False)
+        except ValueError:
+            pass
+    digest = hashlib.sha256(f"{tool}\0{arguments}\0{result}".encode()).hexdigest()
+    reference = digest[:24]
+    retain = len(result) > 700
+    output = f"[数据结果 {reference}]\n{result}" if retain else result
+    cost = count_tokens(output)
+    with _DATA_OUTPUT_LOCK:
+        if digest in context.data_results:
+            note = f"需要细节可用 read_history(result_ref='{reference}')。" if reference in context.data_payloads else ""
+            return "相同的查询结果已在本次任务返回；请使用前面的结果。" + note
+        if context.data_result_tokens + cost > limit:
+            observability.counter("agent_data_result_limited_total", tool=tool)
+            return _DATA_RESULT_LIMITED
+        context.data_results.add(digest)
+        context.data_result_tokens += cost
+        if retain:
+            context.data_payloads[reference] = result
+    return output
 
 
 # --------------------------------------------------------------------------- #
@@ -509,7 +576,12 @@ def read_asset(ctx: RunContextWrapper[TaskContext], name: str) -> str:
         hint = "、".join(available) if available else "（目录里还没有文件）"
         return f"没有这个文件：{wanted}。当前可读的：{hint}。"
     try:
-        return target.read_text(encoding="utf-8")
+        limit = max(1, (result_max_chars() or 8000) - 90)
+        with target.open(encoding="utf-8") as source:
+            preview = source.read(limit + 1)
+        if len(preview) > limit:
+            return preview[:limit] + f"\n（仅展示前 {limit} 字符，正文仍保存在文件中。）"
+        return preview
     except UnicodeDecodeError:
         return f"{wanted} 不是 UTF-8 文本（可能是图片或二进制文件），无法当正文读取。"
     except OSError as e:
@@ -547,6 +619,7 @@ _FILE_RETURN_LIMIT = 20000
 #: 不设 TTL 是因为没有"同一路径、同一大小、同一修改时间但内容不同"的正常情况。
 _QUERY_CACHE: dict[tuple, str] = {}
 _QUERY_CACHE_MAX = 32
+_QUERY_CACHE_LOCK = threading.Lock()
 
 
 def _project_workspace() -> workspace.Workspace | None:
@@ -563,8 +636,7 @@ def _project_workspace() -> workspace.Workspace | None:
 def workspace_tools() -> list[Any]:
     """启用项目空间读写时返回工具；未启用返回空列表。
 
-    由 ``frontline`` 在装配时调用：未配置就**不出现**在 ``tools=[...]`` 里，
-    模型看不到、也不会为它多花一次决策。
+    前台独立启用其中的只读查询入口。
     """
     return (
         [list_data, read_file, write_file, query_asset]
@@ -573,7 +645,26 @@ def workspace_tools() -> list[Any]:
     )
 
 
-@function_tool(failure_error_function=tool_error_handler("list_data"))
+def _workspace_query_enabled(_ctx: Any, _agent: Any) -> bool:
+    return bool(env_str("AGENT_WORKSPACE_DIR", ""))
+
+
+def _read_query_source(ws, rel, extension, sheet):
+    if extension in (".xlsx", ".xlsm"):
+        raw = ws.read_bytes(rel, limit=assetquery.MAX_FILE_BYTES)
+        text, sheet_name, rows, cols = assetquery.xlsx_to_text(raw, sheet=sheet)
+        label = f"至少 {rows}" if rows > assetquery.MAX_ROWS else str(rows)
+        return text, rows, f"（Excel 工作表 {sheet_name!r}：{label} 行 × {cols} 列，首行当表头）\n"
+    return ws.read(rel, limit=assetquery.MAX_FILE_BYTES), None, ""
+
+
+@functools.lru_cache(maxsize=2)
+def _read_cached_source(root, rel, extension, sheet, version):
+    return _read_query_source(workspace.Workspace(root), rel, extension, sheet)
+
+
+@function_tool(failure_error_function=tool_error_handler("list_data"),
+               is_enabled=_workspace_query_enabled)
 @_isolated("list_data")
 def list_data(ctx: RunContextWrapper[TaskContext], prefix: str = "") -> str:
     """列出项目空间里有哪些文件（路径、字节数、修改时间）。
@@ -601,7 +692,7 @@ def list_data(ctx: RunContextWrapper[TaskContext], prefix: str = "") -> str:
         lines.append(f"{rel}\t{size}\t{stamp}")
     if len(entries) >= 200:
         lines.append("…（只列了前 200 个；用 prefix 缩小范围。）")
-    lines.append("（表格类文件（csv/xlsx/json）不要整份 read_file：先 query_asset describe/head。）")
+    lines.append("（表格类文件（csv/xlsx/json）可用 query_asset describe/head 查看结构和样例。）")
     return "\n".join(lines)
 
 
@@ -681,7 +772,8 @@ def write_file(ctx: RunContextWrapper[TaskContext], path: str, content: str) -> 
     return f"已写入 {rel}（{len(content)} 字符，{len(content.encode('utf-8'))} 字节）。"
 
 
-@function_tool(failure_error_function=tool_error_handler("query_asset"))
+@function_tool(failure_error_function=tool_error_handler("query_asset"),
+               is_enabled=_workspace_query_enabled)
 @_isolated("query_asset")
 def query_asset(
     ctx: RunContextWrapper[TaskContext],
@@ -747,6 +839,7 @@ def query_asset(
         )
     rel = (path or "").strip()
     chosen = (op or "head").strip().lower()
+    quarter = required_quarter(ctx.context, [rel]) if isinstance(ctx.context, TaskContext) else None
     target = ws.path(rel)
     try:
         stat = target.stat()
@@ -756,8 +849,9 @@ def query_asset(
     key: tuple | None = None
     if stat is not None:
         key = (
-            rel,
+            target,
             stat.st_mtime_ns,
+            stat.st_ctime_ns,
             stat.st_size,
             chosen,
             sheet,
@@ -769,19 +863,24 @@ def query_asset(
             sql,
             limit,
             offset,
+            quarter,
         )
-        cached = _QUERY_CACHE.get(key)
+        with _QUERY_CACHE_LOCK:
+            cached = _QUERY_CACHE.get(key)
         if cached is not None:
             observability.counter("agent_asset_query_cache_hits_total")
             return cached
 
-    note = ""
-    if Path(rel).suffix.lower() in (".xlsx", ".xlsm"):
-        raw = ws.read_bytes(rel, limit=assetquery.MAX_FILE_BYTES)
-        text, sheet_name, rows_n, cols_n = assetquery.xlsx_to_text(raw, sheet=sheet)
-        note = f"（Excel 工作表 {sheet_name!r}：{rows_n} 行 × {cols_n} 列，首行当表头）\n"
+    started = time.monotonic()
+    extension = target.suffix.lower()
+    if stat is not None:
+        text, excel_rows, note = _read_cached_source(
+            ws.root, rel, extension, sheet,
+            (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, assetquery.MAX_ROWS),
+        )
     else:
-        text = ws.read(rel)
+        text, excel_rows, note = _read_query_source(ws, rel, extension, sheet)
+    observability.histogram("agent_asset_query_seconds", time.monotonic() - started, stage="read_source")
     if len(text) > assetquery.MAX_FILE_BYTES:
         raise ToolContractError(
             f"{rel} 太大（{len(text)} 字符 > {assetquery.MAX_FILE_BYTES}）："
@@ -799,6 +898,9 @@ def query_asset(
             sql=sql,
             limit=limit,
             offset=offset,
+            excel_rows=excel_rows,
+            format_hint={".csv": "csv", ".tsv": "csv", ".json": "json"}.get(extension, ""),
+            **({"quarter": quarter} if quarter is not None else {}),
         )
     except assetquery.QueryError:
         observability.counter("agent_asset_query_total", op=chosen, result="rejected")
@@ -807,15 +909,86 @@ def query_asset(
     observability.counter("agent_asset_query_total", op=chosen, result="ok")
     if saved:
         observability.counter("agent_asset_query_chars_saved_total", amount=saved)
+    source_label = "读取的工作表文本" if excel_rows is not None else "原文"
     result = (
         f"{note}{out}\n"
-        f"（原文 {len(text)} 字符没有进上下文，本次只返回 {len(out)} 字符。）"
+        f"（{source_label} {len(text)} 字符没有进上下文，本次只返回 {len(out)} 字符。）"
     )
     if key is not None:
-        if len(_QUERY_CACHE) >= _QUERY_CACHE_MAX:
-            _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)))
-        _QUERY_CACHE[key] = result
+        with _QUERY_CACHE_LOCK:
+            if key not in _QUERY_CACHE and len(_QUERY_CACHE) >= _QUERY_CACHE_MAX:
+                _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)))
+            _QUERY_CACHE[key] = result
     return result
+
+
+@function_tool(failure_error_function=tool_error_handler("query_chat_data"))
+async def query_chat_data(ctx: RunContextWrapper[TaskContext], reference: str,
+                          op: str = "describe", limit: int = 20, offset: int = 0,
+                          sql: str = "", pattern: str = "", step_number: int = 0) -> str:
+    """按当前会话提供的数据引用预览或查询大段原文。
+
+    Args:
+        reference: 用户消息里的会话数据编号。
+        op: describe 看结构，head/slice 预览，grep 搜索，sql 执行只读 SQL。raw 按 offset 读原信，最多 4000 字符。
+        limit: 返回行数。
+        offset: slice 的起始行，从 0 开始。
+        sql: 查询语句，表名为 data。
+        pattern: grep 的搜索模式。
+        step_number: 对执行记录引用，按编号读取指定动作。普通会话数据不使用。
+    """
+    policy.check("query_chat_data")
+    check_plan_attempt(ctx.context, "query_chat_data", getattr(ctx, "tool_call_id", ""))
+    body = await chat_data.read(reference, ctx.context)
+    if body is None:
+        raise ToolContractError("当前会话找不到该数据引用。")
+    if step_number:
+        try:
+            entry = json.loads(body)
+        except ValueError:
+            entry = None
+        if (not isinstance(entry, dict) or entry.get("kind") != "step_history"
+                or not isinstance(entry.get("steps"), list)):
+            raise ToolContractError("该引用不是执行记录。")
+        step = next((step for step in entry["steps"]
+                     if isinstance(step, dict) and step.get("number") == step_number), None)
+        if step is None:
+            raise ToolContractError("执行记录中没有该步骤编号。")
+        return _data_result(ctx, "query_chat_data", guard.wrap_context(json.dumps(step, ensure_ascii=False)))
+    if op == "raw":
+        begin = max(0, offset)
+        end = min(len(body), begin + 4000)
+        note = f"（原文字符 {begin}–{end}，总长 {len(body)}。"
+        note += f"继续用 offset={end}。）" if end < len(body) else "已到末尾。）"
+        return _data_result(ctx, "query_chat_data", note + "\n" + guard.wrap_context(body[begin:end]))
+    source, format_hint = chat_data.payload(body)
+    result = await run_tool_step(assetquery.run, source, tool="query_chat_data",
+                                 format_hint=format_hint, op=op, limit=limit,
+                                 offset=offset, sql=sql, pattern=pattern)
+    return _data_result(ctx, "query_chat_data", guard.wrap_context(result))
+
+
+@function_tool(failure_error_function=tool_error_handler("query_tables"),
+               is_enabled=_workspace_query_enabled)
+@_isolated("query_tables")
+def query_tables(ctx: RunContextWrapper[TaskContext], paths: list[str], sql: str,
+                 sheets: list[str] | None = None, limit: int = 20) -> str:
+    """完整扫描一到四张工作区源表，再用只读 SQL 做全量聚合或关联。
+
+    Args:
+        paths: 工作区相对路径。按顺序命名为 data、data2、data3、data4。
+        sql: 单条 SELECT 或 WITH。源列保留文本，数值比较请显式 CAST。
+        sheets: 与 paths 同序的 Excel 工作表名。空字符串选择首个工作表。
+        limit: 只限制返回行数，源数据仍完整扫描。
+    """
+    ws = _project_workspace()
+    if ws is None:
+        raise ToolContractError("未配置 AGENT_WORKSPACE_DIR。")
+    if not 1 <= len(paths) <= 4 or (sheets is not None and len(sheets) != len(paths)):
+        raise ToolContractError("请选择一到四张源表；sheets 必须与 paths 同长度。")
+    sources = [(ws.path(path), sheet) for path, sheet in zip(paths, sheets or [""] * len(paths))]
+    quarter = required_quarter(ctx.context, paths) if isinstance(ctx.context, TaskContext) else None
+    return guard.wrap_context(tablequery.run(sources, sql, limit, quarter=quarter))
 
 
 # --------------------------------------------------------------------------- #
@@ -836,7 +1009,7 @@ def kb_search(ctx: RunContextWrapper[TaskContext], query: str, top_k: int = DEFA
     context = ctx.context
     if not isinstance(context, TaskContext) or context.retriever_factory is None:
         observability.counter("rag_hits_total", result="unavailable", via="agent")
-        return "检索不可用：本实例未配置知识库（DOCS_DIR 为空或检索器装配失败）。"
+        raise RuntimeError("检索不可用：本实例未配置知识库（DOCS_DIR 为空或检索器装配失败）。")
 
     limit = max(1, min(int(top_k or DEFAULT_TOP_K), 10))
     context.stats.retrieval_calls += 1
@@ -846,8 +1019,8 @@ def kb_search(ctx: RunContextWrapper[TaskContext], query: str, top_k: int = DEFA
     except Exception as e:  # noqa: BLE001  检索失败不该把整条 agent 链路带崩
         observability.counter("rag_hits_total", result="error", via="agent")
         observability.counter("rag_retrieval_degraded_total", stage="agent_search")
-        logging.warning("agent 链路检索失败，按检索不到处理：%s", e)
-        return "检索失败（知识库暂时不可用），无法提供带出处的结论。"
+        logging.warning("agent 链路检索失败：%s", type(e).__name__)
+        raise RuntimeError("检索失败（知识库暂时不可用），无法提供带出处的结论。") from None
     finally:
         observability.histogram(
             "rag_retrieval_duration_seconds", time.perf_counter() - started, via="agent"
@@ -874,25 +1047,33 @@ def kb_search(ctx: RunContextWrapper[TaskContext], query: str, top_k: int = DEFA
         logging.warning(
             "agent 链路检索到 %d 条片段但正文全为空（索引可能损坏），按检索失败处理", len(hits)
         )
-        return "检索到的片段没有正文（索引可能损坏），无法提供带出处的结论。"
+        raise RuntimeError("检索到的片段没有正文（索引可能损坏），无法提供带出处的结论。")
 
     # 引用编号**全局唯一**：多次检索时按已有条数偏移。不偏移的话，每轮检索都从
     # [1] 重新编号，出口护栏会把第二次检索的 [1] 当成"重复编号"或漏判。
-    offset = len(context.citations)
-    for i, cite in enumerate(usable, start=1):
-        cite["n"] = offset + i
-    context.citations.extend(usable)
+    def key(cite):
+        return (cite.get("source_path") or cite.get("source"), cite.get("chunk_id"),
+                cite.get("page"), cite.get("snippet"))
 
-    body = "\n\n".join(
-        f"[{offset + i}] {c.get('source', '?')}"
-        + (f"（第 {c['page']} 页）" if c.get("page") else "")
-        + f"\n{c.get('snippet', '')}"
-        for i, c in enumerate(usable, start=1)
-    )
-    # 注入防护：工具返回的文本会**直接进模型上下文**，这是外部内容进入模型的真实
-    # 入口。用与 graph.generate 同一套 wrap_context（结构边界 + 按策略处理），
-    # 保证两条链路的防护口径一致 —— 只在其中一条上防护等于没防护。
-    return guard.wrap_context(body)
+    with _DATA_OUTPUT_LOCK:
+        seen = {key(cite): cite["n"] for cite in context.citations}
+        pending = []
+        lines = []
+        for cite in usable:
+            identity = key(cite)
+            if identity in seen:
+                lines.append(f"[{seen[identity]}] 已返回的同一片段。")
+                continue
+            cite["n"] = len(context.citations) + len(pending) + 1
+            seen[identity] = cite["n"]
+            pending.append(cite)
+            page_label = f"（第 {cite['page']} 页）" if cite.get("page") else ""
+            lines.append(f"[{cite['n']}] {cite.get('source', '?')}{page_label}\n{cite['snippet']}")
+        fenced = guard.wrap_context("\n\n".join(lines))
+        result = _data_result(ctx, "kb_search", fenced)
+        if result.endswith(fenced):
+            context.citations.extend(pending)
+        return result
 
 
 # --------------------------------------------------------------------------- #
@@ -913,11 +1094,7 @@ def kb_search(ctx: RunContextWrapper[TaskContext], query: str, top_k: int = DEFA
 # 计划没做完也不挡交付，只提醒一次并放行 —— 挡住交付只会让用户拿到更少的东西。
 # --------------------------------------------------------------------------- #
 def _ok_actions_this_run(context: TaskContext) -> int:
-    """本轮**已经成功**的非计划类工具动作数。
-
-    这是"假完成"唯一的客观对照物：每一步的完成都该有动作撑着。计划自己的两个工具
-    （``update_plan``/``finish_step``）不算动作 —— 否则反复标完成就能把计数刷上去。
-    """
+    """本轮已经成功的非计划类动作总数，用于整份计划的完成度检查。"""
     return sum(
         1
         for step in getattr(getattr(context, "steps", None), "steps", ()) or ()
@@ -1066,6 +1243,21 @@ def finish_step(
             "no_plan",
         )
     try:
+        target = current.get(step_id)
+        if target is not None and (status.strip().lower() or "done") == "done":
+            evidence = [
+                action.seq for action in context.steps.steps
+                if action.status == "ok" and action.settled
+                and action.plan_key == plan_step_key(target)
+                and action.tool not in (*plan.PLAN_TOOLS, "deliver", "get_current_time")
+            ]
+            if not evidence:
+                raise plan.PlanRejected(
+                    f"第 {target.id} 步需要本步骤的成功工具动作作为证据。请先执行并记录结果。",
+                    "unsupported",
+                )
+        else:
+            evidence = []
         step = plan.mark(
             current,
             step_id,
@@ -1073,6 +1265,8 @@ def finish_step(
             result,
             ok_actions=_ok_actions_this_run(context),
         )
+        if evidence:
+            step.evidence_actions = evidence
     except plan.PlanRejected as rejected:
         observability.counter("agent_plan_rejected_total", reason=rejected.reason)
         raise
@@ -1142,6 +1336,7 @@ def save_text_asset(ctx: RunContextWrapper[TaskContext], name: str, content: str
     )
     if isinstance(context, TaskContext):
         context.assets.append(str(path))
+        context.written_text_assets.add(path)
         context.stats.assets += 1
     observability.counter("agent_assets_total", kind="text")
     return str(path)
@@ -1388,6 +1583,69 @@ def forget(ctx: RunContextWrapper[TaskContext], memory_id: str = "",
     if not n:
         return "没找到匹配的记忆（可能编号不对，或它已经失效了）。"
     return f"已作废 {n} 条。"
+
+
+@function_tool(failure_error_function=tool_error_handler("read_history"))
+async def read_history(ctx: RunContextWrapper[TaskContext], start: int = 0, limit: int = 8,
+                       char_offset: int = 0, query: str = "", result_ref: str = "") -> str:
+    """回读当前会话的历史原文，用于查找摘要里省略的具体细节。
+
+    Args:
+        start: 原文条目编号，从 1 开始。0 从最近一页已摘要的原文开始。
+        limit: 要读取的原始条目数，最多 10。系统条目不会展示。
+        char_offset: 条目内字符起点。继续读长条目时搭配 limit=1。
+        query: 按关键词查当前会话原文；返回命中处与原文编号。
+        result_ref: 当前运行中已返回的数据结果编号，使用 char_offset 分页回读。
+    """
+    from .compaction import _item_text
+    from .session import _op_timeout, session_for
+
+    policy.check("read_history")
+    if result_ref:
+        result = ctx.context.data_payloads.get(result_ref)
+        if result is None or char_offset < 0:
+            raise ToolContractError("当前任务找不到该数据结果，或 char_offset 为负数。")
+        end = char_offset + 500
+        hint = f"（还有原文，继续用 char_offset={end}。）" if len(result) > end else ""
+        return _data_result(ctx, "read_history", guard.wrap_context(result[char_offset:end]) + hint)
+    session = session_for(ctx.context.thread_id)
+    read_page = getattr(session, "read_raw_page", None)
+    if read_page is None:
+        raise ToolContractError("当前会话的原文暂时无法读取。")
+    query = query.strip()
+    if not 0 <= start <= 2_147_483_647 or char_offset < 0 or len(query) > 150:
+        raise ToolContractError("start 超出历史编号范围、char_offset 为负数，或关键词超过 150 字符。")
+    count = max(1, min(limit, 10))
+    try:
+        async with asyncio.timeout(_op_timeout()):
+            if query:
+                matches = await session.search_history(query, count)
+                items = [item for _, item in matches]
+            else:
+                first, items = await read_page(start, count)
+                matches = list(enumerate(items, first))
+    except TimeoutError as exc:
+        raise ToolContractError("回读历史超时，请缩小范围后重试。") from exc
+    lines = []
+    for number, item in matches:
+        if (item.get("role") not in ("user", "assistant")
+                and item.get("type") != "function_call_output"):
+            continue
+        body = _item_text(item)
+        begin = max(0, body.lower().find(query.lower()) - 100) if query else char_offset
+        end = begin + 500
+        excerpt = body[begin:end]
+        suffix = f"（续读：start={number}, limit=1, char_offset={end}）" if len(body) > end else ""
+        lines.append(f"[历史 {number}] {excerpt}{suffix}")
+    if not items:
+        return "没有命中的历史条目。" if query else "这一页没有历史条目。"
+    if query:
+        return _data_result(ctx, "read_history",
+                            f"当前会话命中 {len(items)} 条。\n" + guard.wrap_context("\n\n".join(lines)))
+    header = f"当前会话历史条目 {first}–{first + len(items) - 1}。"
+    if len(items) == count:
+        header += f"下一页 start={first + len(items)}。"
+    return _data_result(ctx, "read_history", header + "\n" + guard.wrap_context("\n\n".join(lines)))
 
 
 @function_tool(failure_error_function=tool_error_handler("recall_memory"))

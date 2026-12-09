@@ -280,11 +280,11 @@ def _fake_turn(outcome, *, stream=None):
     return _run
 
 
-def _events(monkeypatch, *, outcome, stream=None, thread_id="fb-1"):
+def _events(monkeypatch, *, outcome, stream=None, thread_id="fb-1", budget=None):
     import app.main as M
 
     monkeypatch.setattr(M, "run_turn", _fake_turn(outcome, stream=stream))
-    gen = M._stream_run(M.TurnRequest(prompt="hi", thread_id=thread_id), "chat")
+    gen = M._stream_run(M.TurnRequest(prompt="hi", thread_id=thread_id), "chat", budget=budget)
 
     async def _run():
         return [ev async for ev in gen]
@@ -306,6 +306,15 @@ def test_delivered_emits_no_task_outcome_event(monkeypatch):
 
     assert _names(events) == ["token", "done"]
     assert "task_outcome" not in _names(events)
+
+
+def test_buffered_delivery_keeps_the_request_output_limit(monkeypatch):
+    from app.quota import RequestBudget
+
+    out = _outcome_for(_ctx(steps=[_ok(1)]), exit_reason="passed", answer="answer " * 40)
+    events = _events(monkeypatch, outcome=out, budget=RequestBudget(1))
+    assert "budget_exceeded" in _names(events)
+    assert "token" not in _names(events)
 
 
 def test_failed_emits_task_outcome_and_no_body(monkeypatch):
@@ -361,3 +370,4 @@ def test_manual_parks_the_draft_instead_of_showing_it(monkeypatch):
     assert "跑偏的内容" in need[0]["data"]
     # 队列里真的躺着这条（即使此刻没有人在线，内容也不能消失）
     assert q.record("fb-manual") is not None
+    assert q.record("fb-manual")["execution"]["reason"] == "off_track"

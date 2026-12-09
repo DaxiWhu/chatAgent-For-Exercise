@@ -52,7 +52,7 @@ from dataclasses import dataclass
 #: ⚠️ 这里忘了改不会报错：``--status`` 会显示 pending 为空（"可以部署"），
 #: 而老库里 v10/v11 的两张表永远建不出来 —— 上线后第一次压缩/第一次写记忆才炸。
 #: 守卫：``tests/test_retention.py::test_schema_version_matches_the_latest_migration``。
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 16
 
 #: 迁移元表。**这份 DDL 必须内联**：它是"记录其他迁移的工具"，不能被别的迁移依赖。
 _MIGRATIONS_TABLE = (
@@ -373,6 +373,25 @@ def _m13_memory_frequency_and_raw(dsn, ctx):
                 cur.execute(statement)
 
 
+def _m14_compaction_boundary(dsn, ctx):
+    import psycopg
+
+    from src.agents.compaction_store import BOUNDARY_SCHEMA_STATEMENTS
+
+    with psycopg.connect(dsn, connect_timeout=10, autocommit=True) as conn:
+        for statement in BOUNDARY_SCHEMA_STATEMENTS:
+            conn.execute(statement)
+
+
+def _m15_chat_data(dsn, ctx):
+    import psycopg
+
+    from src.agents.chat_data import SCHEMA
+
+    with psycopg.connect(dsn, connect_timeout=10, autocommit=True) as conn:
+        conn.execute(SCHEMA)
+
+
 MIGRATIONS: tuple = (
     Migration(1, "rag_chunks 向量表", _m1_rag_chunks),
     Migration(2, "review_queue 审核队列表", _m2_review_queue),
@@ -387,6 +406,9 @@ MIGRATIONS: tuple = (
     Migration(11, "agent_memories 长期记忆表", _m11_long_term_memories),
     Migration(12, "agent_memories 来源/批次/淘汰标记", _m12_memory_lifecycle),
     Migration(13, "agent_memories 访问频率与提炼原话", _m13_memory_frequency_and_raw),
+    Migration(14, "agent_history_compactions 历史读取边界", _m14_compaction_boundary),
+    Migration(15, "agent_chat_data 会话原文引用", _m15_chat_data),
+    Migration(16, "review_queue 执行记录", _m2_review_queue),
 )
 
 

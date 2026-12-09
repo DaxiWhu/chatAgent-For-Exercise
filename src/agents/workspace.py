@@ -131,7 +131,12 @@ class Workspace:
     # ------------------------------------------------------------------ #
     # 读
     # ------------------------------------------------------------------ #
-    def read(self, rel: str) -> str:
+    def read(self, rel: str, *, limit: int | None = None) -> str:
+        if limit is not None:
+            try:
+                return self.read_bytes(rel, limit=limit).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeDecodeError as e:
+                raise WorkspaceError(f"{rel} 不是 UTF-8 文本，无法当正文读取。") from e
         target = self.path(rel)
         if not target.is_file():
             raise WorkspaceError(f"没有这个文件：{rel}（工作区 {self.root}）")
@@ -149,11 +154,14 @@ class Workspace:
         target = self.path(rel)
         if not target.is_file():
             raise WorkspaceError(f"没有这个文件：{rel}（工作区 {self.root}）")
-        if limit is not None and target.stat().st_size > limit:
-            raise WorkspaceError(
-                f"{rel} 有 {target.stat().st_size} 字节，超过 {limit} 字节上限。"
-            )
-        return target.read_bytes()
+        if limit is None:
+            return target.read_bytes()
+        if target.stat().st_size <= limit:
+            with target.open("rb") as source:
+                raw = source.read(limit + 1)
+            if len(raw) <= limit:
+                return raw
+        raise WorkspaceError(f"{rel} 太大，超过 {limit} 字节上限；请先筛选或拆分源文件。")
 
     def list(self, prefix: str = "", *, limit: int = 200) -> list[tuple[str, int, float]]:
         """列出工作区内的文件 → ``[(相对路径, 字节数, 修改时间)]``。

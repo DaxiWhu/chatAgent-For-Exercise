@@ -316,7 +316,10 @@ def _review_sync(evidence: str, *, on_usage: Any = None) -> dict | None:
     except Exception:  # noqa: BLE001
         return None
     try:
-        resp = client.chat.completions.create(
+        from . import budget
+
+        resp = budget.bypass_request(
+            client,
             model=model,
             messages=[
                 {"role": "system", "content": _PROMPT},

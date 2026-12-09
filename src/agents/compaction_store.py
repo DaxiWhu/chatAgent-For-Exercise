@@ -21,9 +21,8 @@
 
 ``covered_items`` 的前提
 ------------------------
-它是"**库里前多少条**"，不是消息 id。理由：官方表虽然有自增 id，但读它要直接查表、
-等于把 SDK 的存储格式当契约；而"前 N 条"只用公开接口就能算 —— 库里只追加，
-**前 N 条的身份永远不变**。
+它是原文分页使用的条目数。新压缩同时存最后一条已覆盖消息的 ID，
+投影沿用 SDK 的 (created_at, id) 顺序从这条之后读取。
 
 ⚠️ 这个前提要守住：一旦出现"按单条删除"（现在的保留策略是按会话整删，不冲突），
 第 N 条之后的全部位置都会前移，``covered_items`` 立刻失真，投影就会**少显示或多显示**
@@ -33,6 +32,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from typing import Any
@@ -43,6 +43,12 @@ __all__ = [
     "PgCompactionStore",
     "make_store",
 ]
+
+BOUNDARY_SCHEMA_STATEMENTS = (
+    "ALTER TABLE agent_history_compactions ADD COLUMN IF NOT EXISTS boundary_id integer",
+    "CREATE INDEX IF NOT EXISTS idx_agent_messages_session_boundary"
+    " ON agent_messages (session_id, created_at, id)",
+)
 
 #: 建表语句。DDL 出处在这里，`app/migrations.py` 只引用不重写（与 `RunControl` 同口径）。
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -92,6 +98,12 @@ class InMemoryCompactionStore:
                 return dict(row)
         return None
 
+    async def invalidate(self, thread_id: str) -> None:
+        async with self._lock:
+            for row in self._rows:
+                if row["thread_id"] == thread_id and row["status"] == "active":
+                    row["status"] = "superseded"
+
     async def record(self, thread_id: str, *, covered_items: int, summary: str,
                      summary_tokens: int = 0, shadowed_tokens: int = 0,
                      scope: str = "history") -> str:
@@ -133,6 +145,205 @@ class PgCompactionStore:
 
     def __init__(self, engine: Any) -> None:
         self._engine = engine
+        self._boundary: tuple[tuple, tuple] | None = None
+        self._covered_memory: tuple[tuple, list[dict]] | None = None
+
+    async def _revision(self, conn: Any, thread_id: str, *, lock: bool = False) -> tuple:
+        from sqlalchemy import text
+
+        sql = (
+            "SELECT sess.xmin::text, (SELECT id FROM agent_messages WHERE session_id = :tid"
+            " ORDER BY created_at DESC, id DESC LIMIT 1) FROM agent_sessions AS sess"
+            " WHERE sess.session_id = :tid"
+        )
+        row = (await conn.execute(text(sql + (" FOR UPDATE OF sess" if lock else "")),
+                                  {"tid": thread_id})).first()
+        return tuple(row) if row is not None else ()
+
+    async def history_revision(self, thread_id: str) -> tuple:
+        """Detect writes during summarization without fetching the log again."""
+        async with self._engine.connect() as conn:
+            return await self._revision(conn, thread_id)
+
+    async def read_range(self, thread_id: str, start: int, limit: int | None) -> list[dict]:
+        """按 SDK 的消息顺序在数据库分页。"""
+        from sqlalchemy import text
+
+        async with self._engine.connect() as conn:
+            rows = await conn.execute(text(
+                "SELECT message_data FROM agent_messages WHERE session_id = :tid"
+                " ORDER BY created_at, id LIMIT :limit OFFSET :start"
+            ), {"tid": thread_id, "limit": limit, "start": start})
+            return [json.loads(raw) for raw in rows.scalars()]
+
+    async def read_context(self, thread_id: str, budget: int, marker: str) -> list[dict]:
+        """Stream a recent suffix, then fetch the anchors outside it by role."""
+        async with self._engine.connect() as conn:
+            return await self._context_rows(conn, thread_id, budget, marker)
+
+    async def _context_rows(self, conn: Any, thread_id: str, budget: int,
+                            marker: str, boundary: tuple | None = None) -> list[dict]:
+        from sqlalchemy import text
+
+        from .history_budget import _item_tokens
+
+        selected = {}
+        total = 0
+        base = "SELECT id, created_at, message_data FROM agent_messages WHERE session_id = :tid"
+        params = {"tid": thread_id, "marker": marker}
+        if boundary is not None:
+            base += " AND (created_at, id) > (:ts, :msg_id)"
+            params.update(ts=boundary[0], msg_id=boundary[1])
+        async with conn.stream(text(base + " ORDER BY created_at DESC, id DESC"), params) as stream:
+            async for page in stream.partitions(32):
+                items = [(row[0], row[1], json.loads(row[2])) for row in page]
+                costs = await asyncio.to_thread(
+                    lambda batch: [_item_tokens(item) for _, _, item in batch], items,
+                )
+                for (key, created, item), cost in zip(items, costs):
+                    selected[key] = (created, item)
+                    total += cost
+                    if total >= budget:
+                        break
+                if total >= budget:
+                    break
+        if total >= budget:
+            clauses = [
+                base + " ORDER BY created_at, id LIMIT 1",
+                base + " AND message_data::jsonb->>'role' = 'user' ORDER BY created_at, id LIMIT 1",
+                base + " AND message_data::jsonb->>'role' = 'user' ORDER BY created_at DESC, id DESC LIMIT 1",
+            ]
+            if marker:
+                clauses.append(base + " AND starts_with(message_data::jsonb->>'content', :marker)"
+                               " ORDER BY created_at DESC, id DESC LIMIT 1")
+            anchors = await conn.execute(text(" UNION ".join(f"({sql})" for sql in clauses)), params)
+            for key, created, raw in anchors:
+                selected[key] = (created, json.loads(raw))
+        return [item for _, (_, item) in sorted(selected.items(), key=lambda pair: (pair[1][0], pair[0]))]
+
+    async def search_history(self, thread_id: str, query: str, limit: int):
+        from sqlalchemy import text
+
+        async with self._engine.connect() as conn:
+            rows = await conn.execute(text(
+                "WITH matches AS (SELECT id, created_at, message_data FROM agent_messages"
+                " WHERE session_id = :tid"
+                " AND (message_data::jsonb->>'role' IN ('user', 'assistant')"
+                " OR message_data::jsonb->>'type' = 'function_call_output')"
+                " AND strpos(lower(coalesce(message_data::jsonb->>'content',"
+                " message_data::jsonb->>'output', '')), :query) > 0"
+                " ORDER BY created_at DESC, id DESC LIMIT :limit)"
+                " SELECT (SELECT count(*) FROM agent_messages AS earlier"
+                " WHERE earlier.session_id = :tid AND (earlier.created_at, earlier.id)"
+                " <= (matches.created_at, matches.id)), message_data"
+                " FROM matches ORDER BY created_at DESC, id DESC"
+            ), {"tid": thread_id, "query": query.lower(), "limit": limit})
+            return [(int(number), json.loads(raw)) for number, raw in rows]
+
+    async def save_chat_data(self, thread_id, tenant, owner, reference, body):
+        from sqlalchemy import text
+
+        async with self._engine.begin() as conn:
+            await conn.execute(text(
+                "INSERT INTO agent_sessions (session_id) VALUES (:tid) ON CONFLICT DO NOTHING"
+            ), {"tid": thread_id})
+            await conn.execute(text(
+                "INSERT INTO agent_chat_data (thread_id, tenant, owner_key, id, body)"
+                " VALUES (:tid, :tenant, :owner, :id, :body) ON CONFLICT DO NOTHING"
+            ), {"tid": thread_id, "tenant": tenant, "owner": owner, "id": reference, "body": body})
+
+    async def load_chat_data(self, thread_id, tenant, owner, reference):
+        from sqlalchemy import text
+
+        async with self._engine.connect() as conn:
+            return (await conn.execute(text(
+                "SELECT body FROM agent_chat_data"
+                " WHERE thread_id = :tid AND tenant = :tenant AND owner_key = :owner AND id = :id"
+            ), {"tid": thread_id, "tenant": tenant, "owner": owner, "id": reference})).scalar()
+
+    async def save_table_scope(self, thread_id, tenant, owner, previous, body):
+        from sqlalchemy import text
+
+        async with self._engine.begin() as conn:
+            await conn.execute(text(
+                "INSERT INTO agent_sessions (session_id) VALUES (:tid) ON CONFLICT DO NOTHING"
+            ), {"tid": thread_id})
+            result = await conn.execute(text(
+                "INSERT INTO agent_chat_data (thread_id, tenant, owner_key, id, body) "
+                "VALUES (:tid, :tenant, :owner, 'active-table-scope', :body) "
+                "ON CONFLICT (thread_id, tenant, owner_key, id) DO UPDATE SET body = EXCLUDED.body "
+                "WHERE agent_chat_data.body = :previous"
+            ), {"tid": thread_id, "tenant": tenant, "owner": owner, "previous": previous, "body": body})
+            return result.rowcount == 1
+
+    async def read_tail(self, thread_id: str, record: dict, *, memory_marker: str = "",
+                        budget: int | None = None):
+        """只读取未覆盖条目；用 SDK 的 (created_at, id) 顺序确定边界。"""
+        from sqlalchemy import text
+
+        covered = int(record["covered_items"])
+        key = (thread_id, record["id"], covered)
+        async with self._engine.connect() as conn:
+            if self._boundary is None or self._boundary[0] != key:
+                base = "SELECT created_at, id FROM agent_messages WHERE session_id = :tid"
+                boundary_id = record.get("boundary_id")
+                if boundary_id is None:  # 旧压缩记录仍可按原条目数定位
+                    sql = base + " ORDER BY created_at, id LIMIT 1 OFFSET :offset"
+                else:
+                    sql = base + " AND id = :id"
+                row = (await conn.execute(text(sql), {
+                    "tid": thread_id, "offset": covered - 1, "id": boundary_id,
+                })).first()
+                if row is None:
+                    return None
+                self._boundary = (key, (row[0], row[1]))
+            boundary = self._boundary[1]
+            params = {"tid": thread_id, "ts": boundary[0], "id": boundary[1]}
+            exists = (await conn.execute(text(
+                "SELECT id FROM agent_messages WHERE session_id = :tid AND id = :id AND created_at = :ts"
+            ), params)).scalar()
+            if exists is None:
+                return None
+            if budget is None:
+                rows = await conn.execute(text(
+                    "SELECT message_data FROM agent_messages WHERE session_id = :tid"
+                    " AND (created_at, id) > (:ts, :id) ORDER BY created_at, id"
+                ), params)
+                tail = [json.loads(raw) for raw in rows.scalars()]
+            else:
+                tail = await self._context_rows(conn, thread_id, budget, memory_marker, boundary)
+            memories = []
+            if memory_marker and not any(
+                isinstance(item.get("content"), str) and item["content"].startswith(memory_marker)
+                for item in tail
+            ):
+                if self._covered_memory is not None and self._covered_memory[0] == key:
+                    return tail, self._covered_memory[1]
+                patterns = []
+                for ensure_ascii in (True, False):
+                    marker = json.dumps(memory_marker, ensure_ascii=ensure_ascii)[1:-1]
+                    marker = marker.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+                    patterns.append(f'%"content":"{marker}%')
+                latest = (await conn.execute(text(
+                    "SELECT message_data FROM agent_messages WHERE session_id = :tid"
+                    " AND (created_at, id) <= (:ts, :id)"
+                    " AND (replace(message_data, '\"content\": ', '\"content\":') LIKE :ascii ESCAPE '!'"
+                    " OR replace(message_data, '\"content\": ', '\"content\":') LIKE :raw ESCAPE '!')"
+                    " ORDER BY created_at DESC, id DESC LIMIT 1"
+                ), {**params, "ascii": patterns[0], "raw": patterns[1]})).scalar()
+                if latest is not None:
+                    memories.append(json.loads(latest))
+                self._covered_memory = (key, memories)
+            return tail, memories
+
+    async def invalidate(self, thread_id: str) -> None:
+        from sqlalchemy import text
+
+        async with self._engine.begin() as conn:
+            await conn.execute(text(
+                "UPDATE agent_history_compactions SET status = 'superseded', invalid_at = now()"
+                " WHERE thread_id = :tid AND status = 'active'"
+            ), {"tid": thread_id})
 
     async def latest_active(self, thread_id: str, scope: str = "history") -> dict | None:
         from sqlalchemy import text
@@ -140,7 +351,7 @@ class PgCompactionStore:
         async with self._engine.connect() as conn:
             row = (await conn.execute(text(
                 "SELECT id, covered_items, summary, summary_tokens, shadowed_tokens,"
-                "       scope, status"
+                "       scope, status, boundary_id"
                 "  FROM agent_history_compactions"
                 " WHERE thread_id = :t AND scope = :s AND status = 'active'"
                 " ORDER BY created_at DESC LIMIT 1"
@@ -150,12 +361,12 @@ class PgCompactionStore:
         return {
             "id": row[0], "covered_items": int(row[1]), "summary": row[2] or "",
             "summary_tokens": int(row[3] or 0), "shadowed_tokens": int(row[4] or 0),
-            "scope": row[5], "status": row[6],
+            "scope": row[5], "status": row[6], "boundary_id": row[7],
         }
 
     async def record(self, thread_id: str, *, covered_items: int, summary: str,
                      summary_tokens: int = 0, shadowed_tokens: int = 0,
-                     scope: str = "history") -> str:
+                     scope: str = "history", expected_revision: tuple | None = None) -> str | None:
         from sqlalchemy import text
 
         new_id = uuid.uuid4().hex
@@ -163,18 +374,34 @@ class PgCompactionStore:
         # "一条 active 都没有" —— 投影这时会退回全量历史，表现成"压缩忽然不生效了"，
         # 而唯一索引也会在那几百毫秒里允许插入第二条 active。
         async with self._engine.begin() as conn:
-            await conn.execute(text(
+            if expected_revision is not None and (
+                await self._revision(conn, thread_id, lock=True) != expected_revision
+            ):
+                return None
+            previous = (await conn.execute(text(
                 "UPDATE agent_history_compactions"
                 "   SET status = 'superseded', invalid_at = now(), superseded_by = :new"
                 " WHERE thread_id = :t AND scope = :s AND status = 'active'"
-            ), {"new": new_id, "t": thread_id, "s": scope})
+                " RETURNING boundary_id, covered_items"
+            ), {"new": new_id, "t": thread_id, "s": scope})).first()
+            boundary_offset = max(0, covered_items - 1)
+            if previous is not None and previous[0] is not None and covered_items > previous[1]:
+                boundary_source = (
+                    "SELECT id FROM agent_messages WHERE session_id = :t AND (created_at, id) >"
+                    " (SELECT created_at, id FROM agent_messages WHERE session_id = :t AND id = :prev)"
+                )
+                boundary_offset -= previous[1]
+            else:
+                boundary_source = "SELECT id FROM agent_messages WHERE session_id = :t"
             await conn.execute(text(
                 "INSERT INTO agent_history_compactions"
                 " (id, thread_id, covered_items, summary, summary_tokens,"
-                "  shadowed_tokens, scope, status)"
-                " VALUES (:id, :t, :n, :s, :st, :sh, :sc, 'active')"
+                "  shadowed_tokens, scope, status, boundary_id)"
+                " VALUES (:id, :t, :n, :s, :st, :sh, :sc, 'active',"
+                f" ({boundary_source} ORDER BY created_at, id LIMIT 1 OFFSET :offset))"
             ), {
                 "id": new_id, "t": thread_id, "n": int(covered_items),
+                "offset": boundary_offset, "prev": previous[0] if previous else None,
                 "s": summary, "st": int(summary_tokens),
                 "sh": int(shadowed_tokens), "sc": scope,
             })

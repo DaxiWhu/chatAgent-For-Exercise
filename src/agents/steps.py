@@ -90,6 +90,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -146,6 +147,54 @@ _MAX_DETAIL = 200
 #: 也与 ``plan.PLAN_TOOLS`` 同源；这里不 import plan（steps 是更底层的一层，
 #: 反向依赖会成环），所以宁可两处各写一次，改一处时要同时改另一处。
 _BOOKKEEPING_TOOLS = frozenset({"update_plan", "finish_step"})
+_PROGRESS_TOOLS = frozenset({"kb_search", "query_asset", "query_tables", "query_chat_data"})
+
+
+class PlanAttemptRejected(ToolContractError):
+    """The requested action was not admitted to the current plan step."""
+
+
+def active_plan_step(context: Any) -> Any:
+    plan = getattr(context, "plan", None)
+    steps = getattr(plan, "steps", ())
+    return next((step for step in steps if step.status == "doing"),
+                next((step for step in steps if step.status == "pending"), None))
+
+
+def plan_step_key(step: Any) -> tuple[str, str] | None:
+    return (step.title.casefold(), step.expect.casefold()) if step is not None else None
+
+
+def check_plan_attempt(context: Any, tool: str, call_id: str = "") -> None:
+    if tool in _BOOKKEEPING_TOOLS or tool == "deliver":
+        return
+    step = active_plan_step(context)
+    log = getattr(context, "steps", None)
+    if step is None or log is None or not steps_enabled():
+        return
+    key = plan_step_key(step)
+    failures = no_progress = earlier_running = 0
+    seen: set[str] = set()
+    for attempt in log.steps:
+        if attempt.plan_key != key or attempt.tool in _BOOKKEEPING_TOOLS:
+            continue
+        if call_id and attempt.call_id == call_id:
+            break
+        if not attempt.settled:
+            earlier_running += 1
+            continue
+        if attempt.status == "failed" and attempt.reason != "plan_attempt":
+            failures += 1
+        elif attempt.tool in _PROGRESS_TOOLS and attempt.result_key:
+            no_progress = no_progress + 1 if attempt.result_key in seen else 0
+            seen.add(attempt.result_key)
+    if failures >= 3 or no_progress >= 2:
+        raise PlanAttemptRejected(
+            f"第 {step.id} 步「{step.title}」已达到尝试上限。请将本步标记为 blocked 并说明原因，"
+            "再继续可以独立完成的步骤。"
+        )
+    if failures + earlier_running >= 3:
+        raise PlanAttemptRejected("请等待本批已启动的动作返回结果，再决定是否继续该步骤。")
 
 _CYCLE_PERIODS = (2, 3)
 """判"来回震荡"时检查的模式长度。
@@ -307,6 +356,8 @@ def _failure_reason(error: Any) -> str:
     # 超时**优先判**：它是 `toolpool` 抛出来的 ``TimeoutError``，与参数无关，也不
     # 说明实现有 bug。放在最前面是因为它和下面两档都不同源，混进去就等于把
     # "预算不够"报成"代码有问题"——那是两种完全不同的处置。
+    if isinstance(error, PlanAttemptRejected):
+        return "plan_attempt"
     if isinstance(error, TimeoutError):
         return "timeout"
     try:
@@ -477,6 +528,9 @@ class ToolStep:
     duration: float = 0.0
     started: float = field(default=0.0, repr=False)
     settled: bool = field(default=False, repr=False)
+    plan_key: tuple[str, str] | None = field(default=None, repr=False)
+    result_key: str = field(default="", repr=False)
+    progress_scope: str = field(default="", repr=False)
     """是否已定格并播报过（失败路径会先后被两个来源碰到，靠它防重复）。"""
 
     def as_dict(self) -> dict:
@@ -499,6 +553,20 @@ class StepLog:
     steps: list[ToolStep] = field(default_factory=list)
     _pending: list[tuple[str, str, str]] = field(default_factory=list, repr=False)
     """已从模型响应里登记、但**还没执行**的调用（``on_tool_start`` 到来时按名取用）。"""
+
+    def restore(self, rows: list[dict]) -> None:
+        if self.steps:
+            return
+        for row in rows:
+            if not isinstance(row, dict) or row.get("status") not in ("ok", "failed"):
+                continue
+            key = row.get("plan_key")
+            self.steps.append(ToolStep(
+                seq=int(row["seq"]), tool=str(row["tool"]), status=row["status"],
+                reason=str(row.get("reason", "")), detail=str(row.get("detail", "")),
+                plan_key=tuple(key) if isinstance(key, list) and len(key) == 2 else None,
+                result_key=str(row.get("result_key", "")), settled=True,
+            ))
 
     # -- 只读 --
     @property
@@ -643,17 +711,19 @@ class StepLog:
             return
         self._pending.extend(calls)
 
-    def begin(self, tool: str) -> None:
+    def begin(self, tool: str, plan_key: tuple[str, str] | None = None) -> None:
         """某个工具开始执行。"""
         if not steps_enabled():
             return
-        fingerprint, call_id = self._take_pending(tool)
+        fingerprint, call_id, progress_scope = self._take_pending(tool)
         self.steps.append(
             ToolStep(
-                seq=len(self.steps) + 1,
+                seq=self.steps[-1].seq + 1 if self.steps else 1,
                 tool=tool,
                 fingerprint=fingerprint,
                 call_id=call_id,
+                plan_key=plan_key,
+                progress_scope=progress_scope,
                 started=time.perf_counter(),
             )
         )
@@ -694,7 +764,7 @@ class StepLog:
 
     # -- 内部 --
     def _append(self, tool: str) -> ToolStep:
-        step = ToolStep(seq=len(self.steps) + 1, tool=tool)
+        step = ToolStep(seq=self.steps[-1].seq + 1 if self.steps else 1, tool=tool)
         self.steps.append(step)
         return step
 
@@ -705,13 +775,22 @@ class StepLog:
                 return step
         return None
 
-    def _take_pending(self, tool: str) -> tuple[str, str]:
-        """按「同名 + 先来先配」取一条待执行的调用信息 ⇒ ``(指纹, 定位编号)``。"""
+    def _take_pending(self, tool: str) -> tuple[str, str, str]:
+        """配对工具调用，并区分不同数据源和分页范围。"""
         for index, (name, _, _) in enumerate(self._pending):
             if name == tool:
                 _, arguments, call_id = self._pending.pop(index)
-                return _fingerprint(tool, arguments), call_id
-        return "", ""
+                scope = ""
+                if tool in _PROGRESS_TOOLS and tool != "kb_search":
+                    try:
+                        parsed = json.loads(arguments or "{}")
+                    except (TypeError, ValueError):
+                        parsed = {}
+                    if isinstance(parsed, dict):
+                        fields = ("path", "paths", "sheet", "sheets", "reference", "offset")
+                        scope = json.dumps([parsed.get(field) for field in fields], ensure_ascii=False)
+                return _fingerprint(tool, arguments), call_id, scope
+        return "", "", ""
 
     def _count_settled(self, fingerprint: str) -> int:
         """**已经定格**的同指纹步骤有几条（调用它的那条自己还没定格）。"""
@@ -738,6 +817,17 @@ class StepLog:
         step.status = status
         step.reason = reason
         step.detail = _clip(detail)
+        if step.plan_key is not None and status == "ok" and isinstance(detail, str):
+            # Strip the per-call receipt while comparing the complete returned payload.
+            body = re.sub(r"^\[数据结果 [0-9a-f]+\]\n", "", detail)
+            if step.tool == "kb_search":
+                citations = sorted(set(re.findall(r"(?m)^\[(\d+)\](?=\s)", body)))
+                if citations:
+                    body = ",".join(citations)
+            elif step.tool in _PROGRESS_TOOLS:
+                # Order and column formatting alone do not add evidence; keep row multiplicity.
+                body = "\n".join(sorted(" ".join(line.split()) for line in body.splitlines() if line.strip()))
+            step.result_key = hashlib.sha256(f"{step.progress_scope}\0{body}".encode()).hexdigest()
         step.duration = max(0.0, time.perf_counter() - step.started) if step.started else 0.0
         # reason 只在失败时有内容，成功时是空串。多一个维度不会让既有查询失效
         # （`status="failed"` 仍然匹配全部失败），但能把"该改描述"与"该改代码"分开。

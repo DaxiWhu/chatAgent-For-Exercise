@@ -242,6 +242,10 @@ def decide(context: Any, *, exit_reason: str, answer: str) -> FallbackVerdict:
             return _v(FAILED, "token_budget", SYSTEM)
         if exit_reason == "run_timeout":
             return _v(FAILED, "run_timeout", SYSTEM)
+        if exit_reason == "context_window":
+            return _v(FAILED, "context_window", SYSTEM)
+        if exit_reason in ("missing_source", "missing_artifact", "result_mismatch", "incomplete_plan"):
+            return _v(FAILED, exit_reason, BUSINESS)
         return _v(FAILED, "no_output", SYSTEM)
 
     # ⑥ 有答复，但**出现过问题信号** ⇒ 照常交付 + 标明"部分结果"。
@@ -317,12 +321,8 @@ def _signal(kinds: dict[str, int], stopped: str | None, exit_reason: str) -> str
         return "unrevertable"
     if stopped:
         return "guard_stop"
-    if exit_reason == "token_budget":
-        return "token_budget"
-    if exit_reason == "run_timeout":
-        return "run_timeout"
-    if exit_reason == "max_turns":
-        return "max_turns"
+    if exit_reason in ("token_budget", "run_timeout", "max_turns", "context_window", "guard_stop", "incomplete_plan"):
+        return exit_reason
     return ""
 
 
@@ -346,7 +346,10 @@ def _plan_unfinished(context: Any) -> list[str]:
     if not callable(unfinished):
         return []
     try:
-        items = list(unfinished())[:MAX_PLAN_UNFINISHED]
+        items = [
+            step for step in current.steps
+            if step.status in ("pending", "doing", "blocked")
+        ][:MAX_PLAN_UNFINISHED]
     except Exception:  # noqa: BLE001 - 清单拼不出来就不列，不能把兜底打挂
         return []
     return [
@@ -354,6 +357,20 @@ def _plan_unfinished(context: Any) -> list[str]:
         f"（{getattr(item, 'status', '')}）"
         for item in items
     ]
+
+
+def recorded_partial(context: Any, exit_reason: str) -> str:
+    """Recover recorded plan results without another model call."""
+    if exit_reason not in ("token_budget", "run_timeout", "max_turns", "guard_stop",
+                           "context_window", "incomplete_plan"):
+        return ""
+    state = getattr(context, "reflection", None)
+    if _kinds_of(state).get("off_track") or getattr(state, "stopped", None) == "unrevertable":
+        return ""
+    current = getattr(context, "plan", None)
+    completed = [step.line() for step in getattr(current, "steps", ())
+                 if step.status == "done" and step.result]
+    return "任务提前停止。以下是本轮已记录的阶段结果。\n\n" + "\n".join(completed) if completed else ""
 
 
 def _unfinished(steps: list[Any], limit: int = MAX_UNFINISHED) -> list[str]:

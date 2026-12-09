@@ -40,6 +40,8 @@ try/except 的可能），而 input filter 抛异常会**原样冒到 ``Runner.r
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar
+from threading import Lock
 from typing import Any
 
 from .. import observability
@@ -71,6 +73,56 @@ class AgentStoppedByBudget(Exception):
         super().__init__(f"本轮已用 {used} token，超过预算 {budget}")
         self.used = used
         self.budget = budget
+
+
+class RequestBudget:
+    """Reserve space before sending requests, including requests from worker threads."""
+
+    def __init__(self, limit: int, spent: int) -> None:
+        self.limit = limit
+        self.spent = spent
+        self.pending = 0
+        self.lock = Lock()
+
+    def reserve(self, input_tokens: int, output_limit: int) -> tuple[int, int]:
+        with self.lock:
+            available = self.limit - self.spent - self.pending
+            output = min(output_limit, available - input_tokens)
+            if output < 1:
+                raise AgentStoppedByBudget(self.spent + self.pending, self.limit)
+            reservation = input_tokens + output
+            self.pending += reservation
+            return reservation, output
+
+    def settle(self, reservation: int, usage: Any) -> None:
+        used = int(getattr(usage, "input_tokens", 0) or 0) + int(
+            getattr(usage, "output_tokens", 0) or 0
+        )
+        with self.lock:
+            self.pending -= reservation
+            self.spent += used or reservation
+
+
+request_budget: ContextVar[RequestBudget | None] = ContextVar("agent_request_budget", default=None)
+
+
+def bypass_request(client: Any, *, model: str, messages: list[dict]) -> Any:
+    ledger = request_budget.get()
+    if ledger is None:
+        return client.chat.completions.create(model=model, messages=messages)
+    from .history_budget import count_tokens
+    import json
+
+    estimate = count_tokens(json.dumps(messages, ensure_ascii=False))
+    reserved, output = ledger.reserve(estimate, 4096)
+    response = None
+    try:
+        response = client.chat.completions.create(
+            model=model, messages=messages, max_tokens=output,
+        )
+        return response
+    finally:
+        ledger.settle(reserved, getattr(response, "usage", None))
 
 
 def run_budget() -> int:

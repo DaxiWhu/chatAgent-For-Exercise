@@ -56,6 +56,7 @@ import logging
 import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any
 
 from .. import observability
@@ -177,7 +178,7 @@ async def run_tool_step(
     """
     loop = asyncio.get_running_loop()
     call = functools.partial(fn, *args, **kwargs)
-    future = loop.run_in_executor(_pool(), call)
+    future = loop.run_in_executor(_pool(), copy_context().run, call)
 
     timeout = step_timeout_seconds()
     if timeout <= 0:

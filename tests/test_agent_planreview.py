@@ -21,7 +21,7 @@ import pytest
 
 from src import observability
 from src.agents import plan, planreview, tools
-from src.agents.steps import ToolStep
+from src.agents.steps import ToolStep, active_plan_step, plan_step_key
 
 SCRATCH = Path(__file__).resolve().parent / "_scratch"
 
@@ -109,7 +109,8 @@ def _call(name: str, ctx, arguments: dict) -> str:
 
 def _ok_action(ctx, name: str = "kb_search") -> None:
     ctx.steps.steps.append(
-        ToolStep(seq=len(ctx.steps.steps) + 1, tool=name, status="ok", settled=True)
+        ToolStep(seq=len(ctx.steps.steps) + 1, tool=name, status="ok", settled=True,
+                 plan_key=plan_step_key(active_plan_step(ctx)))
     )
 
 

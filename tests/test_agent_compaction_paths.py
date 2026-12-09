@@ -284,12 +284,24 @@ def test_client_construction_and_failure(monkeypatch):
     assert C._client_or_none() is None
 
 
-def test_segment_body_truncates_oldest(monkeypatch):
-    """超长段落必须从最老的开始丢并给出上限：否则这一次摘要调用注定超上下文。"""
-    monkeypatch.setattr(C, "_max_segment_chars", lambda: 5)
-    body = C._segment_body([{"role": "user", "content": "abcdefghij"}])
-    assert body == "fghij"
-    assert C._segment_body([]) == ""
+def test_long_summary_sends_each_batch_and_aborts_if_a_batch_fails(monkeypatch):
+    monkeypatch.setattr(C, "_max_segment_chars", lambda: 100)
+    monkeypatch.setattr(C, "_client_or_none", lambda: object())
+    bodies = []
+
+    def call(client, body, **kwargs):
+        bodies.append(body)
+        assert len(body) <= 100
+        return "精简摘要"
+
+    monkeypatch.setattr(C, "_summarize_body", call)
+    segment = [{"role": "user", "content": "old-key " + "s" * 150 + " final-key"}]
+    assert C.summarize_items(segment) == "精简摘要"
+    assert "old-key" in bodies[0] and "final-key" in bodies[-1]
+    assert "精简摘要" in bodies[-1]
+
+    monkeypatch.setattr(C, "_summarize_body", lambda client, body, **kw: "摘要" if "old-key" in body else "")
+    assert C.summarize_items(segment) == ""
 
 
 def test_project_history_rules(monkeypatch):

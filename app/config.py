@@ -845,7 +845,7 @@ AGENT_KB_TOP_K = max(1, _env_int("AGENT_KB_TOP_K", 3))
 #: 单条交付物的字符上限（出口护栏之一，纯确定性、零模型调用）。
 AGENT_MAX_ANSWER_CHARS = max(1000, _env_int("AGENT_MAX_ANSWER_CHARS", 8000))
 
-#: 跨轮对话历史：**送进模型的输入预算**（token）；``None`` = **不限制**。
+#: Agent 的本地窗口预算（token）；``None`` = 不限制。
 #:
 #: ⚠️ 2026-10-03 起取代了原来的"最近条数"口径 —— 条数与 token 是**互不知道对方**的
 #: 两套判据（80 条可能只有 5k token，也可能 120k），而窗口是按 token 计的，所以只留
@@ -859,10 +859,13 @@ AGENT_MAX_ANSWER_CHARS = max(1000, _env_int("AGENT_MAX_ANSWER_CHARS", 8000))
 #: 这里刻意用 ``None`` 而不是 ``0`` 表示"不限"：启动日志与配置回显里，
 #: `0` 会被读成"一个 token 都不给"，而那与"不限"是**完全相反**的两件事。
 #:
-#: ⚠️ 这是**输入**预算、不是整个窗口：工具清单与输出长度不在那个口子的视野里，
-#: 配这个值时必须给它们留余量。口径与取舍见 `src/agents/history_budget.py`。
+#: 模型发送前还会计入工具、输出格式和生成预留。仍须按网关的实际窗口设置。
 _history_token_raw = _env_int("AGENT_HISTORY_TOKEN_LIMIT", 100_000)
-AGENT_HISTORY_TOKEN_LIMIT = _history_token_raw if _history_token_raw > 0 else None
+AGENT_MODEL_CONTEXT_WINDOW = max(0, _env_int("AGENT_MODEL_CONTEXT_WINDOW", 0))
+AGENT_HISTORY_TOKEN_LIMIT = (
+    min(_history_token_raw, AGENT_MODEL_CONTEXT_WINDOW or _history_token_raw)
+    if _history_token_raw > 0 else None
+)
 
 #: 跨轮历史的**压缩**（2026-10-08 新增）。**默认关闭** —— 新链路先可关，
 #: 出问题退回的代价是零（行为与今天**逐字节一致**）。
@@ -1052,7 +1055,7 @@ def as_dict(runtime=None):
                 # 历史与运行现场同库（PG）⇒ 多副本天然共享，不再需要"所有副本指向
                 # 同一个 Redis"那条约束。
                 "shared_configured": bool(DB_URL),
-                # 送进模型的**输入预算**（token），None = 不限。
+                # Agent 的本地窗口预算（token），None = 不限。
                 "token_limit": AGENT_HISTORY_TOKEN_LIMIT,
                 # 对话历史**不设保留期**（0 = 不清）。这是产品口径、不是技术参数。
                 "retention_days": 0,

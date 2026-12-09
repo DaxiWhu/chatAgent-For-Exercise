@@ -52,6 +52,22 @@ _MIN_CHARS = 8
 
 #: Jaccard 相似度低于它才算"换了话题"。
 _SIMILARITY = 0.18
+HINT_PREFIX = "任务切换提示："
+_EXPLICIT_SWITCH = re.compile(r"^(?:另外[，,、\s]|换个话题|换一个话题|另一个问题|新任务|讲讲)")
+_CORRECTION = re.compile(r"^(?:不是|不是说|我说错了|纠正|更正|上面的不对)")
+
+
+def explicit_switch(prompt: str) -> bool:
+    return bool(_EXPLICIT_SWITCH.match((prompt or "").strip()))
+
+
+def is_correction(prompt: str) -> bool:
+    return bool(_CORRECTION.match((prompt or "").strip()))
+
+
+def is_hint(item: Any) -> bool:
+    return (isinstance(item, dict) and item.get("role") == "system"
+            and isinstance(item.get("content"), str) and item["content"].startswith(HINT_PREFIX))
 
 #: 以这些词开头的，一律按"接着上一件事做"处理。
 _CONTINUATION = (
@@ -117,6 +133,10 @@ def looks_new(prompt: str, previous: str) -> bool:
     """这一轮原话是否**看起来**是另一件事（纯函数，不管开关）。"""
     now = (prompt or "").strip()
     before = (previous or "").strip()
+    if before and explicit_switch(now):
+        return True
+    if is_correction(now):
+        return False
     if len(now) < _MIN_CHARS or not before:
         return False
     if now.startswith(_CONTINUATION):
@@ -126,6 +146,8 @@ def looks_new(prompt: str, previous: str) -> bool:
 
 def previous_goal(items: Iterable[Any]) -> str:
     """会话历史里**最后一条**用户原话（跳过系统消息、跳过本模块自己插的提示）。"""
+    from .supplements import PREFIX
+
     found = ""
     for item in items or ():
         if not isinstance(item, dict):
@@ -136,7 +158,7 @@ def previous_goal(items: Iterable[Any]) -> str:
         if not isinstance(content, str):
             continue
         text = content.strip()
-        if not text or text.startswith("任务切换提示："):
+        if not text or text.startswith((HINT_PREFIX, PREFIX, "人工审核意见：")):
             continue
         found = text
     return found
@@ -169,7 +191,7 @@ async def note_for(session_id: str, prompt: str, *, items: list[Any] | None = No
     # 便宜的先判：短句与续做词开头的句子根本不可能"换了任务"，而且它们是最常见的一类。
     # 放在读历史之前，省掉每轮一次 ``session.get_items()``（那是一整份历史的读，
     # 长会话上不便宜）。判据本身与 ``looks_new`` 同一份常量，不会两处漂移。
-    if len(text) < _MIN_CHARS or text.startswith(_CONTINUATION):
+    if not explicit_switch(text) and (len(text) < _MIN_CHARS or text.startswith(_CONTINUATION) or is_correction(text)):
         observability.counter("agent_task_switch_skipped_total", reason="follow_up")
         return ""
     history = items
@@ -179,7 +201,7 @@ async def note_for(session_id: str, prompt: str, *, items: list[Any] | None = No
             return ""
         from . import session as session_store
 
-        history = await session_store.load_items(session_id)
+        history = await session_store.load_items(session_id, context_only=True)
     before = previous_goal(history or [])
     if not before:
         observability.counter("agent_task_switch_skipped_total", reason="no_history")

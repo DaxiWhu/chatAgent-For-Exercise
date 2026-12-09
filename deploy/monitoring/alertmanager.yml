@@ -88,6 +88,23 @@ route:
       group_interval: 1m
       repeat_interval: 1h
 
+    # 质量信号按小时聚合，先匹配再进入通用 availability / agent 路由。
+    - matchers:
+        - kind = "quality"
+      receiver: cost-digest
+      group_wait: 1h
+      group_interval: 1h
+      repeat_interval: 12h
+
+    # 预算防线与持续的可验证业务故障走值班通道。
+    - matchers:
+        - category = "agent"
+        - severity = "critical"
+      receiver: oncall
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 1h
+
     # ② 可用性：服务不可用/错误率失控
     - matchers:
         - category = "availability"
@@ -150,9 +167,7 @@ route:
     # ⑤ agent 能力链路：请求有没有被正确地走完 agent 链路。
     #    复用 oncall —— 处置的人和可用性同一批（先判断是不是"功能坏了"），
     #    但等待更长：agent 的问题极少需要立刻叫醒人，多是"这一轮产出质量不对"。
-    #    ⚠️ 这一组里**没有 critical 了**：原来那条 `AgentLinkDegraded`（链路不可用 ⇒
-    #    静默退回问答链路）随图一起删除 —— 现在链路不可用的表现是**进程起不来**，
-    #    由 availability 组的 `up == 0` / 容器重启覆盖，不该在这里再有一条。
+    #    质量及 critical 的专用路由在上方；这里接其余 Agent 警告。
     - matchers:
         - category = "agent"
       receiver: oncall

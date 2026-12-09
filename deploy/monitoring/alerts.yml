@@ -351,27 +351,19 @@ groups:
           runbook: "1) `docker logs` 搜「存运行现场失败」/「运行没有产生现场」/「运行现场没有落库」，三种日志对应三种成因；2) 连不上库 ⇒ 查 DB_URL、PG 容器、`agent_run_state` 建表（首次写入时才建，权限不足会静默失败）；3) 「没有产生现场」⇒ 是 SDK 侧没有给出 `RunState`（工具没挂审批回调 / 中断没发生），查 `approval.py` 的接线；4) 恢复后抽查一次 `/v1/review` 的 accept 流程。"
 
       - alert: OnlineHallucinationDetected
-        # 线上真实流量的幻觉率（**编造标识符 / 编造引用编号**这两类可被代码证明的错误）。
-        # 与上面 `CitationUnsupportedFrequent` 的分工：那条只看引用编号，
-        # 这条还会看 `KEY=VALUE`、路径、常量这类标识符 —— 而且是在**采样**上算比率。
-        #
-        # ⚠️ 依赖 `RAG_ONLINE_QUALITY_SAMPLE`（2026-11-08 起默认 0.01 = 1%）。若序列
-        #    **不存在**（不是 0）⇒ 本规则 inactive —— 说明采样被显式关掉了，或者
-        #    改了没重启。这是刻意的：没开采样时"没有异常"与"没在检查"必须能分开。
-        #
-        # 分母用 `sum(rate(...))`：分子是无标签的单序列，不聚合会让两侧标签集
-        # 不匹配，表达式的求值结果为空（**永不触发**，且没有任何报错）。
         expr: |
-          rate(online_answer_hallucinated_total[30m])
-          / clamp_min(sum(rate(online_answer_judged_total[30m])), 0.001) > 0.05
+          sum by (release) (increase(online_answer_hallucinated_total[30m]))
+          / sum by (release) (increase(online_answer_judged_total{verdict=~"pass|fail"}[30m])) > 0.05
+          and on (release) sum by (release) (increase(online_answer_judged_total{verdict=~"pass|fail"}[30m])) >= 20
         for: 15m
         labels:
           category: availability
           severity: warning
+          kind: quality
         annotations:
-          summary: "采样到的线上答案里出现编造（占比 > 5%）"
-          description: "近 30 分钟被采样的回答中，{{ $value | humanizePercentage }} 被判定为**确凿编造**（引用了语料里不存在的标识符，或标了不存在的引用编号）。判据是纯规则的、零模型调用，所以这不是主观判断。"
-          runbook: "1) 先看 `online_answer_judged_total{verdict}` 的构成 —— `unknown` 占比过高说明多数回答没有可核的标识符，此时这个比率本身参考价值有限（先确认样本量）；2) 与 `PROMPT_VERSION` / `EMBEDDING_MODEL` / 上游模型名的最近一次变更对照（换模型或改提示词后这类错误最常见）；3) 用离线入口复现：`python scripts/eval_generation.py --live`；4) 若集中在某类问题，考虑收紧 `answer_prompt` 或打开 `RAG_CITATION_CHECK_ACTION=block` 先止损（它会吞掉不可信引用）。"
+          summary: "线上可判定答案中确定性错误比例偏高"
+          description: "发布 {{ $labels.release }} 在 30m 内至少 20 个样本，观测比率 {{ $value | humanizePercentage }}。"
+          runbook: "确认可判样本数、发布版本与引用和标识符证据。"
 
       - alert: IdempotencyConflictsHigh
         # 客户端在拿**同一个 Idempotency-Key** 反复提交 —— 它认为上一次没成功。
@@ -746,6 +738,17 @@ groups:
           summary: "单请求 token 预算频繁被顶到"
           description: "说明 LLM_MAX_TOKENS_PER_REQUEST 配得偏紧，回答常被截断（用户体验受损）。"
           runbook: "看 llm_tokens_per_request 的分布，把预算调到覆盖 P95。"
+
+      - alert: AgentRunBudgetStopsFrequent
+        expr: sum by (release) (increase(agent_runs_total{exit_reason="token_budget"}[30m])) >= 5
+        for: 5m
+        labels:
+          category: cost
+          severity: warning
+        annotations:
+          summary: "Agent 运行预算频繁触发"
+          description: "发布 {{ $labels.release }} 在 30 分钟内至少五次按运行 Token 预算停止。"
+          runbook: "先核对历史、工具返回量及重复调用。确认是合法长任务后再调整预算。"
 
       - alert: ReviewBacklog
         # 这是 Gauge（抓取时刷新），不是计数器 —— 它表达"现在还压着多少"
@@ -1177,27 +1180,19 @@ groups:
           runbook: "1) 先确认闸门是开着的（`AGENT_MULTISTEP_GUARD=1`）；关着时这条序列不存在，别按「没告警=没问题」理解。2) 看 problem 标签：loop ⇒ 查 `agent_action_repeats_total` 与 `agent_action_oscillation_total` 是哪个工具在被反复调用，再看该工具的返回内容是否让模型看不出「没结果」；stuck ⇒ 查 `agent_tool_result_total{status=\"failed\"}` 里同工具的失败档位（bad_args 改描述、error 查实现、timeout 查预算）；off_track ⇒ 查该 agent 的 instructions 里任务边界是否清楚。3) 若同时出现 AgentGuardStopFrequent，说明撤回也没能纠正 ⇒ 按那条的步骤先处置。4) 恢复判据：该序列停止增长。"
 
       - alert: AgentPlanChurnHigh
-        # ★ "计划修改次数"的线上口径：每多少次运行改一次计划。
-        #   为什么不用 `rate(agent_plan_total{action=...})` 直接比绝对数：运行的量本身
-        #   在变（白天多、夜里少），绝对数会把"业务变忙"读成"计划变差"。比成比率
-        #   之后，"每 10 次运行改 3 次以上计划"才是能力问题。
-        # ⚠️ 前提：用不用计划由**模型自己决定**（没有开关）。开着这条序列但一直为 0，
-        #   可能是"模型觉得任务都短"——那不是异常；要确认覆盖率看 `agent_plan_total
-        #   {action="declared"}`。
-        # 高值的三种成因，改法完全不同：① 计划写得太粗（每步没有可核对的结果）⇒ 改
-        #   instructions；② 任务本身在变（用户中途加需求）⇒ 看 `agent_task_switch_total`；
-        #   ③ 监督模型太挑剔 ⇒ 看 `agent_plan_review_total{result="reject"}` 与显式修订原因。
         expr: |
-          rate(agent_plan_total{action="revised"}[30m])
-          / clamp_min(rate(agent_runs_total[30m]), 0.001) > 0.3
+          sum by (release) (increase(agent_plan_total{action="revised"}[30m]))
+          / sum by (release) (increase(agent_runs_total[30m])) > 0.3
+          and on (release) sum by (release) (increase(agent_runs_total[30m])) >= 20
         for: 15m
         labels:
           category: agent
           severity: warning
+          kind: quality
         annotations:
-          summary: "计划修改频率偏高（近 30 分钟平均每次运行改 {{ $value }} 次计划）"
-          description: "开局写下的计划被改得太勤 —— 每 10 次运行里改了 3 次以上。计划的价值在于「先想清楚再动手」：改得越勤，说明第一步就没想清楚，后面的每一步都在还这笔债。注意 `agent_plan_total{action=declared}` 只数**新写的**计划，`revised` 数是**已开始的计划被改动**，两者之比才是这里要看的量。"
-          runbook: "1) 先看 `agent_plan_total{action=declared}`：如果 declared 也很高，说明模型在频繁重开计划，查 instructions 里是不是给了「遇到不确定就重新规划」的暗示。2) 看 `agent_plan_revision_total{decision=forced}`：静默策略开着的环境里，单次改动会被自动拒绝并要求写原因，所以 forced 高 = 模型在试探约束。3) 看 `agent_plan_rejected_total{reason=too_many_revisions}`：到上限后仍在改 ⇒ 这个任务真的不适合计划，或计划被拆成了过多步。4) 与 `agent_task_switch_total{kind=suspected}` 对照：如果同涨，是用户换了需求，不是模型的问题。5) 恢复判据：比率回到 0.3 以下并稳定。"
+          summary: "计划修订次数偏高"
+          description: "发布 {{ $labels.release }} 在 30m 内至少 20 个样本，观测比率 {{ $value | humanizePercentage }}。"
+          runbook: "查看计划覆盖、用户目标切换与修订原因。"
 
       - alert: AgentRevertUnavailable
         # ★ 第 2 级想撤回、但动作不可逆（deliver / generate_image）—— 只能停。
@@ -1242,7 +1237,7 @@ groups:
         #   所以 staging / 开发环境没有这条序列 —— 那不是故障。
         # ⚠️ counter 在启动时每项 +1、进程生命周期内不变 ⇒ 它一旦 firing 就会一直
         #   firing（改完配置要重启才归零）。这是刻意的：配置没改就不该恢复。
-        expr: agent_guard_unset_total > 0
+        expr: agent_guard_unset_total{switch!="token_budget"} > 0
         for: 10m
         labels:
           category: agent
@@ -1290,44 +1285,33 @@ groups:
           runbook: "1) 先看 tool 标签：kb_search 超时 ⇒ 查检索后端（向量库/rerank 地址、索引大小、是否冷启动正在加载）；落盘类 ⇒ 查磁盘与目录权限；2) 日志搜「工具单步超时」，那条 warning 带工具名与实际等待秒数；3) 判断是「工具真的慢」还是「预算配小了」：看 agent_tool_result_total 里同工具的耗时分布，若 p95 就贴着 AGENT_TOOL_TIMEOUT_SECONDS，调大预算即可；若耗时本身在涨，先查依赖；4) 若同时出现 AgentRunFailureRateHigh 或答案里反复出现「这一步没做成」，说明模型没能绕过 ⇒ 先按 1) 修工具，不要只调大超时；5) 观察该序列停止增长即为恢复。"
 
       - alert: AgentRunFailureRateHigh
-        # 与 availability 组的 HighErrorRate 分工：那条看的是 HTTP 5xx，
-        # 而 agent 内部失败会**被兜成一封得体的话术**（synthize 里降级为
-        # ERROR_REPORT 交人工），HTTP 状态仍是 200 —— 不单独看这条就完全看不见。
-        # 分母 clamp_min 保护：没有 agent 流量时不出结果（而不是除零报警）。
         expr: |
-          rate(agent_runs_total{exit_reason=~"error|evaluator_error|max_turns"}[10m])
-          / clamp_min(rate(agent_runs_total[10m]), 0.001) > 0.2
+          sum by (release) (increase(agent_runs_total{exit_reason=~"error|evaluator_error|max_turns|run_timeout|token_budget|context_window|missing_source|missing_artifact|result_mismatch|incomplete_plan|guard_stop"}[10m]))
+          / sum by (release) (increase(agent_runs_total[10m])) > 0.2
+          and on (release) sum by (release) (increase(agent_runs_total[10m])) >= 20
         for: 10m
         labels:
           category: agent
           severity: warning
         annotations:
-          summary: "agent 链路异常收尾比例过高（> 20%）"
-          description: "当前比例 {{ $value | humanizePercentage }}。exit_reason 为 error（上游抖动 / 真实故障）/ evaluator_error（评审解析失败）/ max_turns（步数耗尽）—— 三者都代表流程没跑完。⚠️ 2026-10-03 起 error **不再**被兜成一句得体话术：节点会抛 AgentRunFailed，接口返回 incomplete（客户端看得到失败），所以它可能同时抬高 5xx / 失败占比。"
-          runbook: "按 exit_reason 分头查：error 多为上游超时/协议错误，看 LLM_API_BASE 连通性；evaluator_error 看评审的结构化输出是否稳定（可提 AGENT_EVALUATOR_TRIES）；max_turns 看单任务模型调用分布（agent_model_calls），必要时提 AGENT_MAX_TURNS。⚠️ 链路已拆成前台 / 文学两个节点，**一次请求 = N 次运行**，所以先看 agent_* 的 agent 标签定位是哪一段在失败，再动手。"
+          summary: "Agent 异常收尾比例偏高"
+          description: "发布 {{ $labels.release }} 在 10m 内至少 20 个样本，观测比率 {{ $value | humanizePercentage }}。"
+          runbook: "按发布版本和退出原因检查工具、模型、预算与交付证据。"
 
       - alert: AgentReworkRateHigh
-        # 返工率 = 未一次通过的**请求** / 总请求。这是"agent 能力"最直接的代理指标：
-        # 高返工说明规划或执行不稳（prompt / 拓扑问题），而不是"模型慢"。
-        #
-        # 分母用 `agent_runs_total`（**运行**口径）。这个选择在 2026-10-20 又变回来了：
-        # 图在的时候一次请求可能是 1~2 次运行，那时必须用请求口径的
-        # `agent_route_total{route="agent"}` 当分母（拿运行数会让返工率凭空腰斩）。
-        # 现在一轮 = **一次** `Runner.run`（handoff 在运行内部换人，不新起运行），
-        # 两个口径重新重合，而 `agent_route_total` 已随图删除。
-        # ⚠️ 哪天又出现"一次请求多次运行"，这条分母必须同步换掉，否则返工率会
-        # 被系统性低估 —— 而"腰斩的返工率"看起来像是能力提升了。
         expr: |
-          rate(agent_rework_total[30m])
-          / clamp_min(rate(agent_runs_total[30m]), 0.001) > 0.5
+          sum by (release) (increase(agent_rework_total[30m]))
+          / sum by (release) (increase(agent_runs_total[30m])) > 0.5
+          and on (release) sum by (release) (increase(agent_runs_total[30m])) >= 20
         for: 15m
         labels:
           category: agent
           severity: warning
+          kind: quality
         annotations:
-          summary: "agent 返工率过高（超过一半的任务需要多轮）"
-          description: "当前 {{ $value | humanizePercentage }} 的任务在第 2 轮及以后才交付。它直接对应成本（每次返工 = 再跑一整轮模型调用）。"
-          runbook: "1) 先看 agent_runs_total{exit_reason=\"review_failed\"} 占多少：它才是\"评了没过\"那一类的分母（`agent_review_outcome_total` 已在 2026-10-20 随图删除）；2) 若集中在文学那一段，检查文学 agent 的 instructions 是否给了足够的篇幅/基调约束；3) 若集中在 PPT 那串工具调用，检查结构化输出（SlideDeck）的字段约束是否过严导致反复重试。"
+          summary: "Agent 返工比例偏高"
+          description: "发布 {{ $labels.release }} 在 30m 内至少 20 个样本，观测比率 {{ $value | humanizePercentage }}。"
+          runbook: "检查同一发布版本的交付纠正和重复评审。"
 
       - alert: AgentModelCallsPerRunHigh
         # 平均每次任务的模型调用次数（histogram 的 _sum/_count）。
@@ -1359,19 +1343,111 @@ groups:
           runbook: "1) 若为引用护栏：检查 research 工具是否稳定返回带编号的结论（看 agent_output_check_total 的 status 分布）；2) 若为长度护栏：核对 AGENT_MAX_ANSWER_CHARS 是否与业务期望的篇幅匹配；3) 注意护栏拦截是**正确行为**，要修的是产出质量，不是把护栏关掉。"
 
       - alert: AgentRetrievalEmptyHigh
-        # agent 链路里的检索空召回率。与 RAG 链路的同名问题分开看：
-        # 两者共用检索器，但**触发条件不同**（agent 的查询由模型改写，
-        # 措辞往往更偏、更容易打空）。空召回率高时答案会变成"依据不足"，
-        # 用户看到的是"答不上来"，而检索器本身没有任何错误日志。
         expr: |
-          rate(rag_hits_total{via="agent", result="empty"}[15m])
-          / clamp_min(rate(rag_hits_total{via="agent"}[15m]), 0.001) > 0.5
+          sum by (release) (increase(rag_hits_total{via="agent",result="empty"}[15m]))
+          / sum by (release) (increase(rag_hits_total{via="agent"}[15m])) > 0.5
+          and on (release) sum by (release) (increase(rag_hits_total{via="agent"}[15m])) >= 20
         for: 15m
         labels:
           category: agent
           severity: warning
+          kind: quality
         annotations:
-          summary: "agent 链路检索空召回率过高（> 50%）"
-          description: "当前 {{ $value | humanizePercentage }} 的 agent 检索打空。常见成因：语料目录未挂进容器（DOCS_DIR 指向空目录），或模型改写出的检索式与语料用词偏离较大。"
-          runbook: "1) 先排除语料问题：看启动日志有无 RAG 语料为空的告警；2) 看 agent_retrieved_chunks 的分布确认是不是**全部**打空；3) 若只是部分打空，检查 researcher 的 instructions 里检索式改写的要求是否过于自由（可要求优先复用用户原词）。"
+          summary: "Agent 检索空召回比例偏高"
+          description: "发布 {{ $labels.release }} 在 15m 内至少 20 个样本，观测比率 {{ $value | humanizePercentage }}。"
+          runbook: "查看知识库索引、租户语料和检索词。对照连接失败与正常零命中。"
+
+      - alert: AgentToolFailureRateHigh
+        expr: |
+          sum by (release, tool) (increase(agent_tool_result_total{tool=~"query_asset|query_tables|kb_search|save_text_asset",status="failed"}[15m]))
+          / sum by (release, tool) (increase(agent_tool_result_total{tool=~"query_asset|query_tables|kb_search|save_text_asset",status=~"ok|failed"}[15m])) > 0.2
+          and on (release, tool) sum by (release, tool) (increase(agent_tool_result_total{tool=~"query_asset|query_tables|kb_search|save_text_asset",status=~"ok|failed"}[15m])) >= 10
+        for: 5m
+        labels:
+          category: agent
+          severity: warning
+        annotations:
+          summary: "核心工具 {{ $labels.tool }} 失败比例升高"
+          description: "发布 {{ $labels.release }} 的该工具 15 分钟内至少调用 10 次，失败比例为 {{ $value | humanizePercentage }}。"
+          runbook: "按工具与失败原因查看步骤记录。参数错误查工具契约，超时和执行错误查对应依赖。"
+
+      - alert: AgentRunBudgetDisabled
+        expr: agent_guard_unset_total{switch="token_budget"} > 0
+        for: 10m
+        labels:
+          category: agent
+          severity: critical
+        annotations:
+          summary: "生产 Agent 运行预算未开启"
+          description: "{{ $labels.instance }} 启动时报告运行 Token 预算缺失或为零。"
+          runbook: "检查该生产实例的运行预算配置，修正后重启并确认标记消失。"
+
+      - alert: AgentRunUsageMissing
+        expr: sum by (release, agent) (increase(agent_run_tokens_unmeasured_total[15m])) >= 3
+        for: 5m
+        labels:
+          category: agent
+          severity: warning
+        annotations:
+          summary: "Agent 运行缺少模型用量回执"
+          description: "{{ $labels.release }} 的 {{ $labels.agent }} 在 15 分钟内至少三次出现用量缺失。"
+          runbook: "核对网关的流式及非流式用量回执，检查本地预留、实际账单和回执覆盖率。"
+
+      - alert: AgentQualitySampleUnjudgeable
+        expr: |
+          sum by (release) (increase(online_answer_judged_total{verdict="unknown"}[1h]))
+          / sum by (release) (increase(online_answer_judged_total[1h])) > 0.8
+          and on (release) sum by (release) (increase(online_answer_judged_total[1h])) >= 20
+        for: 15m
+        labels:
+          category: agent
+          severity: warning
+          kind: quality
+        annotations:
+          summary: "线上质量样本可判覆盖不足"
+          description: "过去一小时至少 20 个样本，其中 {{ $value | humanizePercentage }} 无法用确定性规则判定。"
+          runbook: "检查样本任务构成、知识库引用以及规则适用范围。"
+
+      - alert: AgentQualitySamplingSilent
+        expr: |
+          sum by (release) (increase(http_requests_total{path="/v1/chat",status="200"}[2h])) >= 1000
+          unless on (release)
+          (
+            sum by (release) (increase(online_answer_judged_total[2h])) > 0
+            or sum by (release) (increase(online_quality_sampling_errors_total[2h])) > 0
+          )
+        for: 15m
+        labels:
+          category: agent
+          severity: warning
+          kind: quality
+        annotations:
+          summary: "有聊天流量但质量抽样无读数"
+          description: "发布 {{ $labels.release }} 两小时至少有 1000 条 HTTP 200 聊天请求，但采样结果和采样错误均无增量。"
+          runbook: "核对抽样配置、正文是否成功产出以及 Prometheus 抓取是否完整。停采审批记录应写明原因。"
+
+      - alert: AgentSyntheticTaskFailure
+        expr: |
+          (chatagent_probe_passed / chatagent_probe_attempted <= 0.5)
+          and chatagent_probe_attempted >= 3
+          and (time() - chatagent_probe_end_timestamp_seconds < 25 * 60)
+        for: 20m
+        labels:
+          category: agent
+          severity: critical
+        annotations:
+          summary: "固定业务任务 {{ $labels.scenario }} 持续评测失败"
+          description: "独立业务探测至少三个样本，一半及以上持续失败。"
+          runbook: "查看业务评测逐次记录，检查实际产物、答案与工具调用，再核对同时间线上故障。"
+
+      - alert: AgentSyntheticProbeStale
+        expr: time() - chatagent_probe_end_timestamp_seconds > 25 * 60
+        for: 5m
+        labels:
+          category: agent
+          severity: warning
+        annotations:
+          summary: "业务探测 {{ $labels.scenario }} 已停止更新"
+          description: "最近一批业务探测已超过 25 分钟未更新。"
+          runbook: "检查定时任务进程、模型连接以及 textfile 输出目录，确认最近一次完成时间。"
 
