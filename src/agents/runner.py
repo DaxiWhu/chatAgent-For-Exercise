@@ -85,6 +85,8 @@ docstring。本文件负责"把它接上"：``run_agent(session_id=...)`` 取会
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -146,7 +148,7 @@ from .guards import (
 )
 from .hooks import AGENT_HOOKS
 from .specialists import literary_agent
-from .tools import render_slide_deck
+from .tools import _matches_artifact, render_slide_deck
 
 
 def session_for(session_id: str):
@@ -341,8 +343,41 @@ async def model_input_filter(data: Any) -> Any:
     它判的是"还该不该继续"，不是"这一条能不能塞下"。
     """
     context = getattr(data, "context", None)
+    if getattr(context, "stop_requested", None) and context.stop_requested():
+        raise asyncio.CancelledError
     deadline.check(context)
     budget.check(context)
+    agent_name = getattr(getattr(data, "agent", None), "name", "")
+    checkpoint_agents = getattr(context, "checkpoint_agents", set())
+    top_level = not checkpoint_agents or agent_name in checkpoint_agents
+    steering = []
+    if top_level and getattr(context, "read_steering", None):
+        steering = await context.read_steering()
+        for item in steering:
+            source = item["run_id"]
+            if item["seq"] <= context.applied_steering.get(source, 0):
+                continue
+            text = item["message"]
+            quarter = delivery_check.quarter_from(text)
+            sources = delivery_check.requested_sources(text)
+            if not sources and text.startswith(("改用", "换成")):
+                sources = delivery_check.mentioned_sources(text)
+            context.written_text_assets.clear()
+            if context.required_table_sources or delivery_check.requested_sources(context.goal) or sources:
+                if sources:
+                    context.required_table_sources = sources
+                elif not context.required_table_sources:
+                    context.required_table_sources = delivery_check.requested_sources(context.goal)
+                if quarter:
+                    context.required_table_quarter = quarter
+                context.queried_sources.clear()
+                context.scoped_totals.clear()
+                context.table_scope_note = (
+                    "用户已调整查表条件。旧结果不能用于交付，按最后一条补充重新查表。"
+                    f"源表：{', '.join(sorted(context.required_table_sources))}。"
+                    + (f"季度：{context.required_table_quarter}。" if context.required_table_quarter else "")
+                )
+            context.applied_steering[source] = item["seq"]
     if isinstance(context, TaskContext):
         data.model_data.input[:] = memory.visible_snapshots(data.model_data.input, context)
         data.model_data.input[:] = [
@@ -377,7 +412,27 @@ async def model_input_filter(data: Any) -> Any:
         )
         if context.table_scope_note:
             injected.input.append({"role": "system", "content": context.table_scope_note})
-    return _inject_supplements(injected, getattr(injected, "context", None) or context)
+    injected = _inject_supplements(injected, getattr(injected, "context", None) or context)
+    existing = {_item_text(item) for item in injected.input}
+    for item in steering:
+        line = supplements.PREFIX + item["message"]
+        if line not in existing:
+            injected.input.append({"role": "user", "content": line})
+            existing.add(line)
+    if top_level and getattr(context, "save_checkpoint", None):
+        items = [item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump")
+                 else item for item in injected.input]
+        checkpoint = {
+            "items": items, "agent": agent_name,
+            "context": approval._context_payload(context),
+            "steering": dict(context.applied_steering),
+        }
+        if context.chat_data or len(json.dumps(checkpoint, ensure_ascii=False).encode("utf-8")) > 524288:
+            checkpoint = None
+        await context.save_checkpoint(checkpoint, context.applied_steering)
+    if getattr(context, "stop_requested", None) and context.stop_requested():
+        raise asyncio.CancelledError
+    return injected
 
 
 def _item_text(item: Any) -> str:
@@ -528,7 +583,11 @@ def _flush_deterministic_steps(ctx: TaskContext) -> None:
     if deck is not None and "slides" not in ctx.rendered:
         # `recall` 现在给的是 dict（见 `TaskContext.record`），不再是 pydantic 对象 ——
         # 所以这里用 `json.dumps` 而不是 `model_dump_json()`。
-        path = render_slide_deck(json.dumps(deck, ensure_ascii=False), ctx.asset_dir)
+        def check_stop():
+            if ctx.stop_requested and ctx.stop_requested():
+                raise asyncio.CancelledError
+
+        path = render_slide_deck(json.dumps(deck, ensure_ascii=False), ctx.asset_dir, before_commit=check_stop)
         ctx.assets.append(path)
         ctx.stats.assets += 1
         ctx.rendered.add("slides")
@@ -847,6 +906,7 @@ async def run_agent(
         context.chat_data.clear()
         context.chat_references.clear()
     context.thread_id = session_id
+    context.checkpoint_agents = {agent.name, LITERARY_AGENT.name}
     context.supplement_cursor = supplements.cursor(session_id)
     context.data_results.clear()
     context.data_payloads.clear()
@@ -861,23 +921,30 @@ async def run_agent(
     context.table_scope_question = ""
     context.turn_context_notes.clear()
     context.step_history_ref = ""
-    if resume is not None:
+    if resume is not None or context.checkpoint is not None:
         # 接着跑：输入是"那次被打断的运行现场"，不是新一轮的用户输入。
         # ⚠️ **不接会话** —— 历史已经在现场里了；再接一次会把同一段历史喂两遍，
         # 而症状是"模型看到的内容莫名翻倍"，从代码上完全看不出来。
         session = None
-        run_input: Any = await approval.restore(
-            resume.snapshot,
-            agent=agent,
-            context=context,
-            approved=resume.approved,
-            reason=resume.reason,
-        )
+        if resume is not None:
+            run_input: Any = await approval.restore(
+                resume.snapshot, agent=agent, context=context,
+                approved=resume.approved, reason=resume.reason,
+            )
+            carried = approval.carried_context(resume.snapshot)
+            context.applied_steering.update(carried.get("applied_steering", {}))
+        else:
+            checkpoint = context.checkpoint
+            run_input = checkpoint["items"]
+            carried = checkpoint["context"]
+            context.applied_steering.update(checkpoint.get("steering", {}))
+            context.write_receipts.update(checkpoint.get("writes", {}))
+            if checkpoint.get("agent") == literary_agent.name:
+                agent = literary_agent
         # ★ 计划要跟着现场回来（2026-12-05）：恢复会新起一个 TaskContext
         #   （`context_override`），计划不搬过来的话，模型一回来就"没有计划"，
         #   交付时的完成度提醒与 finish_step 会**静默失效** —— 那种失败没有任何
         #   报错，只有"提醒怎么不出现了"这种要读代码才能发现的现象。
-        carried = approval.carried_context(resume.snapshot)
         if context.plan is None:
             context.plan = plan.restore(carried.get("plan"))
         context.goal = str(carried.get("goal") or context.goal)
@@ -887,7 +954,18 @@ async def run_agent(
         context.written_text_assets.update(Path(path) for path in carried.get("written_text_assets", ()))
         context.scoped_totals.update(carried.get("scoped_totals", ()))
         context.table_scope_note = str(carried.get("table_scope_note") or "")
+        context.citations[:] = carried.get("citations", [])
+        context.citations_text = carried.get("citations_text", "")
+        context.assets[:] = carried.get("assets", [])
         context.steps.restore(carried.get("steps") or [])
+        if context.checkpoint is not None:
+            for receipt in context.write_receipts.values():
+                if (receipt.get("tool") == "save_text_asset" and receipt.get("artifact")
+                        and await asyncio.to_thread(_matches_artifact, receipt)):
+                    artifact = Path(receipt["artifact"])
+                    context.written_text_assets.add(artifact)
+                    if str(artifact) not in context.assets:
+                        context.assets.append(str(artifact))
     else:
         session = session_for(session_id)
         if (append_prompt or session is None) and not context.human_feedback:
@@ -1108,7 +1186,19 @@ async def run_agent(
             and ended_on != ENTRY_AGENT.name
         )
         # 渲染大纲、收资产：确定性步骤，放在代码里而不是做成工具。
-        _flush_deterministic_steps(context)
+        deck = context.recall("slides")
+        if context.record_write and deck is not None and "slides" not in context.rendered:
+            key = hashlib.sha256(json.dumps(["render_deck", deck], sort_keys=True).encode()).hexdigest()
+            if key in context.write_receipts:
+                context.assets.append(context.write_receipts[key]["result"])
+                context.rendered.add("slides")
+            elif await context.record_write(key, {"tool": "render_deck"}):
+                await asyncio.to_thread(_flush_deterministic_steps, context)
+                await context.record_write(key, {"tool": "render_deck", "result": context.assets[-1]})
+            else:
+                raise RuntimeError("大纲渲染结果待核对")
+        else:
+            _flush_deterministic_steps(context)
         # 转交：这次运行没有"前台给用户的答复"，产出是接手方写的东西。
         # 用"没评审"给它定档会让 `agent_runs_total{exit_reason="unreviewed"}` 虚高
         # （转交是常态，不是漏审）。
@@ -1194,6 +1284,16 @@ async def run_agent(
         fallback.report(
             verdict, exit_reason=exit_reason, agent=getattr(agent, "name", "")
         )
+    if context.checkpoint is not None and deliverable and (verdict is None or verdict.outcome == "delivered"):
+        history_session = session_for(session_id)
+        if history_session is not None:
+            try:
+                await asyncio.wait_for(
+                    history_session.add_items([{"role": "assistant", "content": deliverable}]),
+                    timeout=session_module._op_timeout(),
+                )
+            except Exception:
+                logging.warning("续跑交付的会话记录写入失败", exc_info=True)
 
     # 引用校验：**只算，不拦**。接口层按 `citation_check` 决定要不要下发引用，
     # 拦截逻辑不在算的这一层（在这里改写文案会让"模型到底产出了什么"不可复现）。

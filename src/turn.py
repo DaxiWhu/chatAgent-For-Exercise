@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import approval, runner
-from .agents.context import TaskContext
+from .agents.context import TaskContext, active_turn
 from .rag.pool import DOCS_DIR, get_retriever
 
 __all__ = [
@@ -63,6 +63,9 @@ class TurnRequest:
 
     resume: approval.ResumeRequest | None = None
     """接着跑一次被打断的运行（工具审批）。给了它就不再是"新起一轮"。"""
+
+    checkpoint: dict | None = None
+    steering_from: str = ""
 
     max_turns: int | None = None
     """覆盖单次运行的 LLM 调用上限；``None`` 用 ``runner.MAX_TURNS``。"""
@@ -125,13 +128,17 @@ async def run_turn(
     extra: dict[str, Any] = {}
     if req.max_turns is not None:
         extra["max_turns"] = req.max_turns
-    return await runner.run_agent(
-        ENTRY_AGENT,
-        prompt=req.prompt,
-        context=context,
-        session_id=req.thread_id,
-        resume=req.resume,
-        on_text=on_text,
-        trace_metadata=trace_metadata,
-        **extra,
-    )
+    token = active_turn.set(context)
+    try:
+        return await runner.run_agent(
+            ENTRY_AGENT,
+            prompt=req.prompt,
+            context=context,
+            session_id=req.thread_id,
+            resume=req.resume,
+            on_text=on_text,
+            trace_metadata=trace_metadata,
+            **extra,
+        )
+    finally:
+        active_turn.reset(token)

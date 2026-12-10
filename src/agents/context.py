@@ -44,6 +44,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,8 @@ from .plan import Plan
 from .planreview import ReviewState
 from .reflection import ReflectionState
 from .steps import StepLog
+
+active_turn: ContextVar[Any] = ContextVar("active_turn", default=None)
 
 
 def _jsonable(value: Any) -> Any:
@@ -254,6 +257,16 @@ class TaskContext:
     现取水位等于"这次调用之前的补充全算新的" ⇒ 同一条补充会在每一轮被重复注入。
     水位必须在**run 开始时**定格一次（见 ``runner.run_agent``）。
     """
+
+    run_id: str = ""
+    checkpoint: dict | None = None
+    checkpoint_agents: set[str] = field(default_factory=set)
+    read_steering: Callable | None = None
+    save_checkpoint: Callable | None = None
+    record_write: Callable | None = None
+    stop_requested: Callable | None = None
+    applied_steering: dict[str, int] = field(default_factory=dict)
+    write_receipts: dict[str, dict] = field(default_factory=dict)
 
     chat_data: dict[str, str] = field(default_factory=dict)
     chat_references: dict[str, str] = field(default_factory=dict)

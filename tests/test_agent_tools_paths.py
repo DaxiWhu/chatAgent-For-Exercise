@@ -650,21 +650,12 @@ def test_recall_memory_renders_empty_and_pinned_items(monkeypatch):
 # --------------------------------------------------------------------------- #
 # 七、大纲渲染（确定性步骤，不是工具）
 # --------------------------------------------------------------------------- #
-def test_render_slide_deck_renders_title_subtitle_and_notes(monkeypatch):
+def test_render_slide_deck_renders_title_subtitle_and_notes(tmp_path):
     """钉住 Markdown 渲染的固定形状：标题、副标题、编号、要点、备注。
 
     错的话：``speaker_notes`` 被丢（讲课的人看不到备注）；或编号从 0 开始
     （PPT 页码与正文对不上）；或空行没插，Markdown 会把相邻条目并成一段。
     """
-    written = {}
-
-    def fake_write(self, data, *args, **kwargs):
-        written["data"] = data
-        return len(data)
-
-    monkeypatch.setattr(T, "_ensure_dir", lambda path: Path(path))
-    monkeypatch.setattr(Path, "write_text", fake_write)
-
     deck = json.dumps(
         {
             "title": "季度复盘",
@@ -676,10 +667,10 @@ def test_render_slide_deck_renders_title_subtitle_and_notes(monkeypatch):
         },
         ensure_ascii=False,
     )
-    result = T.render_slide_deck(deck, NO_DIR)
+    result = T.render_slide_deck(deck, tmp_path)
 
     assert result.endswith("deck.md")
-    text = written["data"]
+    text = Path(result).read_text(encoding="utf-8")
     assert text.startswith("# 季度复盘\n")
     assert "_Q3_" in text
     assert "## 1. 结论" in text

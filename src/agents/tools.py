@@ -175,6 +175,12 @@ def _reject_extra_args(tool: str, fn: Callable[..., Any], ctx: Any) -> None:
     )
 
 
+def _check_stop(context) -> None:
+    stop = getattr(context, "stop_requested", None)
+    if stop and stop():
+        raise asyncio.CancelledError
+
+
 def _isolated(tool: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """把一个**同步**工具实现包成 async：进独立线程池跑，带单步超时。
 
@@ -202,6 +208,8 @@ def _isolated(tool: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
         async def inner(*args: Any, **kwargs: Any) -> Any:
+            context = getattr(args[0], "context", None) if args else None
+            _check_stop(context)
             # 能力准入放最前面：它不需要上下文、也不占线程，而且必须在**任何**
             # 参数解析/落盘之前 —— 未登记的工具不该有机会碰到半行代码。
             policy.check(tool)
@@ -209,7 +217,36 @@ def _isolated(tool: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
                 check_plan_attempt(getattr(args[0], "context", None), tool,
                                    getattr(args[0], "tool_call_id", ""))
             _reject_extra_args(tool, fn, args[0] if args else None)
-            result = await run_tool_step(fn, *args, tool=tool, **kwargs)
+            journal = getattr(context, "record_write", None)
+            key = ""
+            if (tool == "deliver" and getattr(context, "read_steering", None) and
+                    any(item["seq"] > context.applied_steering.get(item["run_id"], 0)
+                        for item in await context.read_steering())):
+                raise ToolContractError("有新的用户补充，先重新核对任务，再提交交付。")
+            if journal and tool in {"write_file", "save_text_asset", "generate_image", "remember", "forget"}:
+                bound = inspect.signature(fn).bind(*args, **kwargs)
+                bound.apply_defaults()
+                values = dict(list(bound.arguments.items())[1:])
+                key = hashlib.sha256(json.dumps([tool, values], sort_keys=True).encode()).hexdigest()
+                if key in context.write_receipts:
+                    receipt = context.write_receipts[key]
+                    artifact = receipt.get("artifact")
+                    if artifact and not _matches_artifact(receipt):
+                        raise ToolContractError("原产物已变化，请重新读取核对。")
+                    return receipt["result"]
+                entry = {"tool": tool, **_write_evidence(tool, context, values)}
+                if not await journal(key, entry):
+                    raise ToolContractError("该写入已登记或当前无法记录结果，请先核对。")
+            _check_stop(context)
+
+            def invoke():
+                _check_stop(context)
+                return fn(*args, **kwargs)
+
+            result = await run_tool_step(invoke, tool=tool)
+            if key:
+                receipt = {**entry, "result": result}
+                await journal(key, receipt)
             if tool in ("query_asset", "query_tables", "read_asset") and args:
                 output = _data_result(args[0], tool, result)
                 context = getattr(args[0], "context", None)
@@ -235,6 +272,35 @@ def _isolated(tool: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         return inner
 
     return wrap
+
+
+def _write_evidence(tool, context, args):
+    if tool == "write_file" and (ws := _project_workspace()):
+        rel = args["path"].strip()
+        content = args["content"]
+        path = ws.path(rel)
+        result = f"已写入 {rel}（{len(content)} 字符，{len(content.encode('utf-8'))} 字节）。"
+    elif tool == "save_text_asset":
+        content = args["content"]
+        path = _asset_workspace(Path(context.asset_dir)).path(f"{_safe_name(args['name'], 'asset')}.txt")
+        result = str(path)
+    elif tool == "generate_image":
+        prompt, style = args["prompt"], args["style"]
+        content = f"[placeholder image]\nprompt: {prompt}\nstyle: {style}\n"
+        path = _asset_workspace(Path(context.asset_dir)).path(f"{_safe_name(prompt, 'image')}.prompt.txt")
+        result = str(path)
+    else:
+        return {}
+    return {"artifact": str(path), "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "expected_result": result}
+
+
+def _matches_artifact(receipt):
+    try:
+        with Path(receipt["artifact"]).open("rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest() == receipt["sha256"]
+    except OSError:
+        return False
 
 
 _DATA_RESULT_LIMITED = "本次任务的数据回读额度不足。请缩小选择范围或先在服务端聚合，再读取小结果。"
@@ -765,9 +831,10 @@ def write_file(ctx: RunContextWrapper[TaskContext], path: str, content: str) -> 
             raise ToolContractError(
                 f"{rel} 在你读取之后被改过：请重新 read_file，再基于最新内容改写。"
             )
-        ws.write(rel, content, require_observed=True, observed=seen)
+        ws.write(rel, content, require_observed=True, observed=seen,
+                 before_commit=lambda: _check_stop(state))
     else:
-        ws.write(rel, content)
+        ws.write(rel, content, before_commit=lambda: _check_stop(state))
     state.observed[rel] = content
     return f"已写入 {rel}（{len(content)} 字符，{len(content.encode('utf-8'))} 字节）。"
 
@@ -1332,7 +1399,7 @@ def save_text_asset(ctx: RunContextWrapper[TaskContext], name: str, content: str
     # 文件，不会留下半截正文；半截正文最坏的地方是下一轮 read_asset 会把那半截当成
     # "上一版稿子"继续改，而错误已经沉淀进文件里了。覆盖前另有备份与单文件上限。
     path = _asset_workspace(_ensure_dir(Path(base))).write(
-        f"{_safe_name(name, 'asset')}.txt", content
+        f"{_safe_name(name, 'asset')}.txt", content, before_commit=lambda: _check_stop(context)
     )
     if isinstance(context, TaskContext):
         context.assets.append(str(path))
@@ -1373,6 +1440,7 @@ def generate_image(ctx: RunContextWrapper[TaskContext], prompt: str, style: str 
     path = _asset_workspace(_ensure_dir(Path(base))).write(
         f"{_safe_name(prompt, 'image')}.prompt.txt",
         f"[placeholder image]\nprompt: {prompt}\nstyle: {style}\n",
+        before_commit=lambda: _check_stop(context),
     )
     if isinstance(context, TaskContext):
         context.assets.append(str(path))
@@ -1700,7 +1768,7 @@ def recall_memory(ctx: RunContextWrapper[TaskContext], query: str = "",
     return "\n".join(lines)
 
 
-def render_slide_deck(deck_json: str, asset_dir: Path | str) -> str:
+def render_slide_deck(deck_json: str, asset_dir: Path | str, *, before_commit=None) -> str:
     """把结构化大纲渲染成 Markdown 文件（确定性步骤）。
 
     deck_json: ``SlideDeck`` 的 JSON 串（``model_dump_json()``）。
@@ -1721,7 +1789,7 @@ def render_slide_deck(deck_json: str, asset_dir: Path | str) -> str:
             lines.append(f"  > 备注：{slide['speaker_notes']}")
         lines.append("")
     path = _ensure_dir(Path(asset_dir)) / "deck.md"
-    path.write_text("\n".join(lines), encoding="utf-8", newline="")
+    workspace.Workspace._atomic_write(path, "\n".join(lines).encode("utf-8"), before_commit=before_commit)
     observability.counter("agent_assets_total", kind="deck")
     return str(path)
 

@@ -1,31 +1,15 @@
-"""运行控制：登记"当前有哪些任务在跑"，并承接"停下"的请求。
+"""登记运行、转达停止信号并保存可恢复进度。
 
-为什么需要一张表，而不是一个进程内字典
-------------------------------------
-停下是**跨副本**的：用户的 `/stop` 请求可能落在 A 副本，而任务跑在 B 副本。
-进程内字典在那种情况下会返回"没有正在运行的任务"，而它其实正在跑 —— 这是最难
-排查的一类错误（用户说"点了没反应"，日志里一切正常）。
-
-所以：**登记与停止请求都落库**，执行侧轮询。单副本部署下 `dsn` 为空，退回内存表，
-行为一致（只是跨副本不生效，而单副本本来就没有跨副本）。
-
-为什么按 ``run_id`` 而不是按 ``thread_id`` 判定"能不能停"
-----------------------------------------------------
-按 thread 会带一个无法消除的竞态：任务刚跑完、停止请求才到 ⇒ 标记留在库里
-⇒ **下一轮一开始就被停**。用户看到的是"刚发出去就被打断"，而且没有任何线索。
-``run_id`` 把"停哪一次"钉死：run 结束即删行，请求到达时找不到 ⇒ 明确回
-"当前没有正在运行的任务"。
-
-为什么不复用检查点 / 审核队列
---------------------------
-那两个回答的是"内容进行到哪了"，本模块回答的是"这次执行还在不在"。生命周期
-也完全不同：run 结束就要消失（否则就是垃圾），而检查点是长期数据。
+运行编号固定每次执行的边界。结束时保留终态与安全断点，停止和领取都按运行校验。
+配置 PostgreSQL 时由多副本共享。开发环境可以使用进程内存。
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
+from copy import deepcopy
 
 from . import metrics
 
@@ -71,6 +55,10 @@ class RunControl:
               stop_requested_by TEXT NOT NULL DEFAULT ''
             )
             """,
+            f"""ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS progress JSONB NOT NULL DEFAULT '{{"status":"running"}}'""",
+            f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ",
+            f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT now()",
+            f"CREATE INDEX IF NOT EXISTS {TABLE}_finished ON {TABLE}(finished_at)",
             f"""
             CREATE INDEX IF NOT EXISTS {TABLE}_thread_running
               ON {TABLE} (thread_id)
@@ -89,53 +77,306 @@ class RunControl:
                 for statement in self.schema_statements():
                     cur.execute(statement)
 
+    def _edit(self, run_id, thread_id, operation=None, *, reserve_run="", expire=False, require_live=False):
+        """Read or atomically edit one run's durable progress."""
+        if not self.enabled or not run_id:
+            return None
+        if not self.dsn:
+            with self._lock:
+                row = self._runs.get(run_id)
+                if not row or row["thread_id"] != thread_id:
+                    return None
+                if require_live and (row["stopped"] or "finished_at" in row):
+                    return None
+                progress = row["progress"]
+                if not operation:
+                    return deepcopy(progress)
+                if reserve_run and any(
+                    child in self._runs and "finished_at" not in self._runs[child]
+                    for item in progress.get("messages", []) if (child := item.get("started_by"))
+                ):
+                    return None
+                result = operation(progress)
+                if reserve_run and result is not None:
+                    self._runs[reserve_run] = {
+                        "thread_id": thread_id, "tenant": row["tenant"], "stopped": False, "by": "",
+                        "progress": self._reservation(result),
+                    }
+                return result
+        from psycopg.types.json import Jsonb
+
+        from . import pg
+
+        with pg.connect(self.dsn) as conn, conn.cursor() as cur:
+            if expire:
+                cur.execute(
+                    f"UPDATE {TABLE} SET finished_at=now(), progress=progress || '{{\"status\":\"interrupted\"}}'"
+                    " WHERE run_id=%s AND thread_id=%s AND finished_at IS NULL"
+                    " AND heartbeat_at < now() - interval '2 minutes'",
+                    (run_id, thread_id),
+                )
+            lock = " FOR UPDATE" if operation else ""
+            live = (" AND stop_requested_at IS NULL AND finished_at IS NULL"
+                    " AND heartbeat_at >= now() - interval '2 minutes'" if require_live else "")
+            cur.execute(
+                f"SELECT progress, tenant FROM {TABLE} WHERE run_id=%s AND thread_id=%s{live}{lock}",
+                (run_id, thread_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            progress = row[0]
+            if operation is None:
+                return progress
+            if reserve_run:
+                children = [item["started_by"] for item in progress.get("messages", [])
+                            if item.get("started_by")]
+                if children:
+                    cur.execute(
+                        f"SELECT 1 FROM {TABLE} WHERE run_id=ANY(%s) AND finished_at IS NULL"
+                        " AND heartbeat_at >= now()-interval '2 minutes' LIMIT 1",
+                        (children,),
+                    )
+                    if cur.fetchone():
+                        return None
+            result = operation(progress)
+            if reserve_run and result is not None:
+                cur.execute(
+                    f"INSERT INTO {TABLE} (run_id, thread_id, tenant, progress)"
+                    " VALUES (%s,%s,%s,%s)",
+                    (reserve_run, thread_id, row[1], Jsonb(self._reservation(result))),
+                )
+            cur.execute(f"UPDATE {TABLE} SET progress=%s WHERE run_id=%s", (Jsonb(progress), run_id))
+            return result
+
+    @staticmethod
+    def _reservation(result):
+        return {"status": "starting", "checkpoint": result.get("checkpoint"),
+                "writes": result.get("writes", {})}
+
+    def progress(self, run_id, thread_id):
+        return self._edit(run_id, thread_id, expire=True)
+
+    def messages(self, run_id, thread_id):
+        if not self.dsn:
+            with self._lock:
+                row = self._runs.get(run_id)
+                if not row or row["thread_id"] != thread_id:
+                    return []
+                return deepcopy(row["progress"].get("messages", []))
+        from . import pg
+
+        with pg.connect(self.dsn) as conn, conn.cursor() as cur:
+            cur.execute(f"SELECT progress->'messages' FROM {TABLE} WHERE run_id=%s AND thread_id=%s",
+                        (run_id, thread_id))
+            row = cur.fetchone()
+            return (row and row[0]) or []
+
+    @staticmethod
+    def resumable(progress):
+        return bool(progress and progress.get("checkpoint")
+                    and not progress.get("uncertain_writes") and not progress.get("continued_by"))
+
+    def record_write(self, run_id, thread_id, key, entry):
+        def record(progress):
+            uncertain = progress.setdefault("uncertain_writes", {})
+            completed = progress.setdefault("writes", {})
+            if entry.get("result") is not None:
+                uncertain.pop(key, None)
+                completed[key] = entry
+                return True
+            if (progress.get("status") != "running" or key in uncertain
+                    or (key not in completed and len(completed) + len(uncertain) >= 64)):
+                return False
+            uncertain[key] = entry
+            return True
+
+        return self._edit(run_id, thread_id, record, require_live=entry.get("result") is None)
+
+    def heartbeat(self, run_id):
+        if not self.dsn:
+            return True
+        from . import pg
+
+        with pg.connect(self.dsn) as conn, conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {TABLE} SET heartbeat_at=now() WHERE run_id=%s AND finished_at IS NULL"
+                " AND heartbeat_at >= now() - interval '2 minutes'",
+                (run_id,),
+            )
+            return cur.rowcount == 1
+
+    def update(self, run_id, thread_id, **fields):
+        def apply(progress):
+            progress.update(fields)
+            return True
+
+        return self._edit(run_id, thread_id, apply)
+
+    def append_message(self, run_id, thread_id, entry, *, idem_key="", fingerprint=""):
+        def append(progress):
+            messages = progress.get("messages", [])
+            if idem_key:
+                existing = next((item for item in messages if item.get("_idem_key") == idem_key), None)
+                if existing:
+                    return existing["seq"] if existing["_fingerprint"] == fingerprint else None
+            if progress.get("status") not in ("running", "awaiting_review"):
+                return None
+            if len(messages) >= 20:
+                return None
+            seq = len(messages) + 1
+            progress.setdefault("messages", []).append({
+                **entry, "seq": seq, "_idem_key": idem_key, "_fingerprint": fingerprint,
+            })
+            return seq
+
+        return self._edit(run_id, thread_id, append)
+
+    def seal_review(self, run_id, thread_id):
+        def seal(progress):
+            progress["status"] = "review_resuming"
+            return deepcopy(progress.get("messages", []))
+
+        return self._edit(run_id, thread_id, seal) or []
+
+    def mark_applied(self, run_id, thread_id, sequence):
+        def mark(progress):
+            applied = progress.setdefault("applied_steering", {})
+            applied[run_id] = max(sequence, applied.get(run_id, 0))
+
+        self._edit(run_id, thread_id, mark)
+
+    def complete_review(self, run_id, thread_id):
+        def complete(progress):
+            if progress.get("status") != "review_resuming":
+                return None
+            progress["status"] = "completed"
+            progress.pop("checkpoint", None)
+            return progress.get("review_source")
+
+        return self._edit(run_id, thread_id, complete)
+
+    def claim_continuation(self, run_id, thread_id, new_run_id, *, queued_seq=None, confirmed=()):
+        def claim(progress):
+            status = progress.get("status")
+            if queued_seq is None:
+                uncertain = progress.get("uncertain_writes", {})
+                if (status not in ("stopped", "disconnected", "timeout", "failed", "interrupted", "partial")
+                        or not progress.get("checkpoint") or progress.get("continued_by")
+                        or set(confirmed) != set(uncertain)):
+                    return None
+                completed = progress.setdefault("writes", {})
+                for key, entry in uncertain.items():
+                    completed[key] = {**entry, "confirmed": True, "result": "用户已核对，确认该操作已完成。"}
+                uncertain.clear()
+                progress["continued_by"] = new_run_id
+                return deepcopy(progress)
+            if status not in ("completed", "stopped", "disconnected", "timeout", "failed", "interrupted", "partial"):
+                return None
+            applied = progress.get("applied_steering", {}).get(run_id, 0)
+            queued = next((item for item in progress.get("messages", [])
+                           if not item.get("started_by") and
+                           (item["kind"] == "after_turn" or
+                            (status == "completed" and item["seq"] > applied))), None)
+            if queued is None or queued["seq"] != queued_seq:
+                return None
+            queued["started_by"] = new_run_id
+            return dict(queued)
+
+        return self._edit(run_id, thread_id, claim, reserve_run=new_run_id, expire=True)
+
+    def purge(self, thread_id):
+        if self.dsn:
+            from . import pg
+
+            with pg.connect(self.dsn) as conn, conn.cursor() as cur:
+                cur.execute(f"DELETE FROM {TABLE} WHERE thread_id=%s", (thread_id,))
+            return
+        with self._lock:
+            for run_id in list(self._runs):
+                if self._runs[run_id]["thread_id"] == thread_id:
+                    del self._runs[run_id]
+
     # -- 登记 -------------------------------------------------------------- #
-    def begin(self, run_id: str, thread_id: str, tenant: str = "") -> None:
+    def begin(self, run_id: str, thread_id: str, tenant: str = "") -> bool:
         """登记一次运行开始。失败**只记日志不抛** —— 登记不上不该让请求失败。
 
         为什么降级而不是抛：登记只影响"能不能被停"，不影响"能不能跑"。为了一个
         可选能力把整个对话打死，是把内部故障升级成用户可见的失败。
         """
         if not self.enabled or not run_id:
-            return
+            return False
         if not self.dsn:
             with self._lock:
-                self._runs[run_id] = {"thread_id": thread_id, "tenant": tenant,
-                                      "stopped": False, "by": ""}
-            return
+                cutoff = time.monotonic() - 86400
+                for old_id in list(self._runs):
+                    if self._runs[old_id].get("finished_at", float("inf")) < cutoff:
+                        del self._runs[old_id]
+                row = self._runs.setdefault(run_id, {"thread_id": thread_id, "tenant": tenant,
+                                                     "stopped": False, "by": "", "progress": {}})
+                row["progress"]["status"] = "running"
+            return True
         try:
             from . import pg
 
             with pg.connect(self.dsn) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        f"INSERT INTO {TABLE} (run_id, thread_id, tenant) "
-                        "VALUES (%s, %s, %s) ON CONFLICT (run_id) DO NOTHING",
+                        f"DELETE FROM {TABLE} WHERE finished_at < now() - interval '1 day'"
+                        " OR (finished_at IS NULL AND heartbeat_at < now() - interval '1 day')"
+                    )
+                    cur.execute(
+                        f"INSERT INTO {TABLE} (run_id, thread_id, tenant, progress) "
+                        """VALUES (%s, %s, %s, '{"status":"running"}')
+                        ON CONFLICT (run_id) DO UPDATE SET heartbeat_at=now(),
+                          progress=agent_runs.progress || EXCLUDED.progress
+                        WHERE agent_runs.progress->>'status'='starting'
+                          AND agent_runs.finished_at IS NULL
+                          AND agent_runs.heartbeat_at >= now() - interval '2 minutes'""",
                         (run_id, thread_id, tenant),
                     )
+                    return cur.rowcount == 1
         except Exception:  # noqa: BLE001
             metrics.inc("run_control_errors_total", op="begin")
             logging.warning("运行登记失败（本次运行将无法被主动停止）：run=%s", run_id,
                             exc_info=True)
+            return False
 
-    def finish(self, run_id: str) -> None:
-        """运行结束：删掉登记行。
-
-        ⚠️ 必须删而不是标记 —— 留下的行会让同一个 thread 的下一次运行"看起来
-        已经在跑"。删了之后 `/stop` 找不到 ⇒ 明确回 409，而不是误停下一轮。
-        """
+    def finish(self, run_id: str, *, retain: bool = False, status="", partial="") -> None:
+        """关闭运行的停止入口，并按需保留终态供状态查询。"""
         if not self.enabled or not run_id:
             return
         if not self.dsn:
             with self._lock:
-                self._runs.pop(run_id, None)
+                if retain and run_id in self._runs:
+                    row = self._runs[run_id]
+                    row["finished_at"] = time.monotonic()
+                    progress = row["progress"]
+                    if status != "awaiting_review" or progress.get("status") not in ("review_resuming", "completed"):
+                        progress["status"] = status
+                    progress["partial"] = partial
+                    if status == "completed":
+                        row["progress"].pop("checkpoint", None)
+                else:
+                    self._runs.pop(run_id, None)
             return
         try:
             from . import pg
 
             with pg.connect(self.dsn) as conn:
                 with conn.cursor() as cur:
-                    cur.execute(f"DELETE FROM {TABLE} WHERE run_id = %s", (run_id,))
+                    if retain:
+                        cur.execute(
+                            f"UPDATE {TABLE} SET finished_at=now(), progress="
+                            "(CASE WHEN %s='completed' THEN progress-'checkpoint' ELSE progress END) "
+                            "|| jsonb_build_object('status', CASE WHEN %s='awaiting_review' "
+                            "AND progress->>'status' IN ('review_resuming','completed') "
+                            "THEN progress->>'status' ELSE %s::text END, 'partial', %s::text) "
+                            "WHERE run_id=%s AND finished_at IS NULL",
+                            (status, status, status, partial, run_id),
+                        )
+                    else:
+                        cur.execute(f"DELETE FROM {TABLE} WHERE run_id=%s", (run_id,))
         except Exception:  # noqa: BLE001
             metrics.inc("run_control_errors_total", op="finish")
             logging.warning("运行登记清理失败（该行会残留到手动清理）：run=%s", run_id,
@@ -151,9 +392,10 @@ class RunControl:
             with self._lock:
                 if not run_id:
                     run_id = next((rid for rid in reversed(self._runs)
-                                   if self._runs[rid]["thread_id"] == tid), "")
+                                   if self._runs[rid]["thread_id"] == tid
+                                   and "finished_at" not in self._runs[rid]), "")
                 row = self._runs.get(run_id)
-                if row is None or row["thread_id"] != tid:
+                if row is None or row["thread_id"] != tid or "finished_at" in row:
                     return None
                 if not row["stopped"]:
                     row["stopped"] = True
@@ -169,7 +411,8 @@ class RunControl:
                         "stop_requested_by = CASE WHEN stop_requested_at IS NULL "
                         "THEN %s ELSE stop_requested_by END WHERE run_id = ("
                         f"  SELECT run_id FROM {TABLE} WHERE thread_id = %s "
-                        "   AND (%s = '' OR run_id = %s) "
+                        "   AND finished_at IS NULL AND (%s = '' OR run_id = %s) "
+                        "   AND heartbeat_at >= now() - interval '2 minutes' "
                         "   ORDER BY started_at DESC, run_id DESC LIMIT 1"
                         ") RETURNING run_id",
                         (actor, tid, run_id, run_id),
@@ -212,13 +455,14 @@ class RunControl:
             return 0
         if not self.dsn:
             with self._lock:
-                return len(self._runs)
+                return sum("finished_at" not in row for row in self._runs.values())
         try:
             from . import pg
 
             with pg.connect(self.dsn) as conn:
                 with conn.cursor() as cur:
-                    cur.execute(f"SELECT count(*) FROM {TABLE}")
+                    cur.execute(f"SELECT count(*) FROM {TABLE} WHERE finished_at IS NULL"
+                                " AND heartbeat_at >= now() - interval '2 minutes'")
                     row = cur.fetchone()
                     return int(row[0]) if row else 0
         except Exception:  # noqa: BLE001

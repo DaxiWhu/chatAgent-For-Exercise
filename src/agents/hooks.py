@@ -35,6 +35,7 @@ hooks（SDK 源码里 ``as_tool`` 有独立的 ``hooks=`` 形参，默认 None�
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from agents import RunHooks
@@ -183,6 +184,9 @@ class AgentRunHooks(RunHooks[TaskContext]):
 
     async def on_tool_start(self, context, agent, tool) -> None:
         """本地工具开始执行。"""
+        stop = getattr(getattr(context, "context", None), "stop_requested", None)
+        if stop and stop():
+            raise asyncio.CancelledError
         stats = stats_of(context)
         if stats is not None:
             stats.tool_calls += 1

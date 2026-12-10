@@ -155,10 +155,10 @@ pytest tests/ -q
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | POST | `/v1/chat` | SSE 流式对话。事件：`token` 增量文本、`plan` 计划步骤变化（仅本轮用过 `update_plan` 时才有，payload = 整份计划）、`trace` **这一次运行的步骤账本**（`tool` 调用序列 + 计划完成度，排查用）、`citations` 引用、`need_review` 需人工审核、`budget_exceeded` 超 token 预算、`timeout` 超请求总时限（终止性，其后无 `done`）、`stopped` 被用户停止（终止性，其后无 `done`）、`done` 结束、`error` 异常 |
-| POST | `/v1/chat/resume` | **续跑停在审批上的运行**（SSE，事件同 `/v1/chat`）。body：`{thread_id}`。⚠️ 当前**恒回 409**：官方只在「产生 interruption」时给可恢复现场，而本项目唯一的中断点就是交付审批 ⇒ 那就该走 `/v1/review`；断流 / 超时那一类没有现场（官方明确写明留给应用自己），如实回 409 并指路「重发消息」 |
-| GET | `/v1/sessions/{thread_id}` | **会话状态快照**。纯读、幂等，返回 `status` / `resumable` / `draft` / `messages` / `citations` / `pending_review` |
-| POST | `/v1/sessions/{thread_id}/messages` | **任务执行中补一句话**（不触发运行、不占配额、无 SSE）。body：`{message}`。生效时机：本次运行的下一次模型调用 → 下一个 agent 节点 → 下一轮。支持 `Idempotency-Key`（重试不会写两遍）。会话后端不可用时 503（那份补充存不下来） |
-| POST | `/v1/sessions/{thread_id}/stop` | 请求停止运行。客户端可把聊天或审核 SSE 响应头 `X-Agent-Run-Id` 的值作为查询参数 `run_id`，明确指定要停的那一次。省略时沿用旧客户端的「停止当前最新运行」行为。接口成功表示请求已受理，收到终止性的 `stopped` 事件才表示本轮已收流。已发送正文保留，`resumable` 为 false。指定运行已结束或找不到时返回 409。 |
+| POST | `/v1/chat/resume` | 提交会话编号和运行编号，从最近的安全断点继续。加上排队序号可领取队首任务。仍在等审批时调用审核入口。 |
+| GET | `/v1/sessions/{thread_id}` | 查询会话。提供查询参数 `run_id` 时，返回指定执行的终态、已发送正文、补充进度与待核对操作。 |
+| POST | `/v1/sessions/{thread_id}/messages` | 提交中途补充或排队任务。提供 `run_id` 时只影响指定执行。支持 `Idempotency-Key`，相同请求重试复用原序号。 |
+| POST | `/v1/sessions/{thread_id}/stop` | 请求停止运行。通过查询参数 `run_id` 指定 SSE 响应头 `X-Agent-Run-Id` 对应的运行。省略时选择最新在途运行。接口成功表示已受理，收到 `stopped` 才表示本轮已停止。事件同时给出是否有安全断点。指定运行已结束或找不到时返回 409。 |
 | POST | `/v1/review` | 人工审核 resume。body：`{thread_id, action: "accept"\|"revise", feedback}`。非审核态返回 409 |
 | GET | `/v1/reviews` | 待人工审核队列（分页列举，含草稿摘要与评分） |
 | GET | `/health` | 兼容旧路径，等价于 `/health/live`，恒返回 `{"status":"ok"}` |
@@ -209,47 +209,19 @@ python scripts/snapshot_openapi.py --write    # 确认变更后重新生成
 「版本号 → 三个模板渲染后的 sha256」映射，只改文本不改版本号会直接测红。
 该测试同时断言提示词**没有回流**到 `src/` 的代码里（只允许出现在 `src/prompts.py`）。
 
-### 断点续传
+### 暂停、继续与中途补充
 
-SSE 一断（弱网、切后台、代理超时），客户端手里往往只剩「已经打到屏幕上的那半句」。
-但先把一件事说清楚：**可恢复的现场不是客户端断流时产生的**。
+客户端保存 SSE 响应头 `X-Agent-Run-Id`。停止后或连接中断时，使用 `GET /v1/sessions/{thread_id}?run_id=...` 查询这一次运行。终态区分已完成、主动停止、断线、超时、执行失败、部分完成和等待审批。服务端临时保留已发送正文，界面可按终态标记半截回答。
 
-| 情形 | 有没有可恢复的现场 | 客户端该怎么办 |
-|---|---|---|
-| 模型在交付那一刻声明要人审（`needs_review`） | **有** —— 运行真的停在官方 `RunState` 上，由 `app/runs.py` 落库 | 调 `/v1/review`（要的是**人的决定**，不是 resume） |
-| 客户端断流 / 请求超时 / 用户点「停止」 | **没有** —— 那是取消，官方只对 interruption 产现场 | 重发消息；带同一个 `Idempotency-Key` 会重放上次结果 |
-| 正常跑完 | 没有（也不需要） | 直接渲染 `draft` / `messages` |
+| 用户操作 | 客户端如何调用 |
+| --- | --- |
+| 中途补充 | 调 `POST /v1/sessions/{thread_id}/messages`，提交 `run_id`、`message` 与 `kind: "steer"`。返回已收到。状态查询会显示补充是否已组装进目标运行的模型请求。 |
+| 当前任务结束后再做 | 向同一接口提交 `kind: "after_turn"`。当前运行结束后，客户端持返回的 `seq` 和原运行编号调用 `POST /v1/chat/resume`，将序号放到 `queued_seq`。只能领取队首，前一项仍在执行时需等待。已完成时仍来不及应用的补充会显示为 `next_turn`，也可按序领取。 |
+| 从断点继续 | 提交 `thread_id`、`run_id`。服务端原子领取最近的安全断点，并为续跑分配新运行编号。查询原运行的 `continued_by` 可找回该编号。 |
+| 核对结果待确认的写操作 | 状态中的 `uncertain_writes` 列出待核对操作。内置文件写入会在续跑前自动比对文件内容。需要人工确认时，核对实际结果后可在续跑请求提交 `confirmed_write_keys`，只填确已完成且仍待确认的操作编号。 |
+| 处理审批 | 继续用 `POST /v1/review`。等待期间的补充如果改变了待审输入，服务端让模型重新核对待批动作。 |
 
-这一层的失效方式是**静默**的：假设"断流后还能接着跑"，接口会返回 200，客户端以为
-续上了，实际上是从头又跑一遍 —— 已经发出去的 token 重发一遍、已经落盘的资产再做一次。
-
-> 官方对「崩溃恢复与副作用对账」是**明确不管**的：`human_in_the_loop.md` 把这一层
-> 指给 Dapr / Temporal / Restate / DBOS 这类耐久执行引擎。本项目不引第二个编排框架，
-> 所以**不假装能续** —— 没有现场时 `/v1/chat/resume` 如实回 409 并指路重发消息。
-
-```text
-① SSE 断了
-   └─> GET /v1/sessions/{thread_id}
-         status=awaiting_review → POST /v1/review     （需要人的决定）
-         status=completed       → 取 draft/messages 渲染即可
-         status=unknown         → 从未开始，或已被清理
-```
-
-`status` 只有三种，判据是「有没有现场 / 有没有待审记录 / 有没有历史」：
-
-| 判据 | status | 客户端该做什么 |
-|---|---|---|
-| `run_store` 里有现场，或审核队列里有 `pending` 记录 | `awaiting_review` | 弹审核界面，调 `/v1/review`；`pending_review` 里有草稿 |
-| 该会话有历史条目（官方 `Session`） | `completed` | 直接渲染 `draft` / `messages` |
-| 两者都没有 | `unknown` | 当新会话处理 |
-
-> `resumable` **只在真有现场时为 true**。有历史 ≠ 能接着跑：历史只证明这一轮收过尾。
-> 把这两件事混成一个字段，客户端就会对着一条已完成的会话反复调 resume。
-
-
-> 快照端点是**只读**的：它只查会话属主、**不写**登记表。否则"先读一次"就能把别人
-> 还没开始的 `thread_id` 占为己有。多租户下查不到属主一律 404（fail-closed），
-> 避免它变成"某个会话是否存在"的枚举探针。
+生产部署需要应用迁移 17。配置 PostgreSQL 后，运行状态、补充和检查点可跨副本读取，执行进程失联约两分钟后可查询中断状态。终态通常保留一天。单进程无 PostgreSQL 时，运行状态仅保留在进程内。检查点限制为 512 KiB，依赖进程本地原文时跳过该检查点。详见 [暂停、续跑与插话复盘](REVIEW_pause_resume_steering.md)。
 
 ### 请求体积上限（两层，别只做一层）
 

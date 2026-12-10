@@ -269,6 +269,8 @@ def snapshot(result: Any) -> str:
 def _context_payload(ctx: Any) -> dict:
     """挑出"能存得回来"的上下文字段（取舍理由见模块 docstring 末节）。"""
     return {
+        "run_id": getattr(ctx, "run_id", "") or "",
+        "applied_steering": dict(getattr(ctx, "applied_steering", {}) or {}),
         "tenant": getattr(ctx, "tenant", "") or "",
         "docs_dir": getattr(ctx, "docs_dir", "") or "",
         "asset_dir": str(getattr(ctx, "asset_dir", "") or ""),

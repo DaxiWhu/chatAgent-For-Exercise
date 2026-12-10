@@ -46,6 +46,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -66,6 +68,7 @@ from .. import observability
 from ..envutil import env_float, env_int
 from ..rag import guard
 from . import sandbox
+from .context import active_turn
 from .steps import tool_error_handler
 
 __all__ = [
@@ -607,6 +610,24 @@ class _ContentGuarded:
         arguments: dict[str, Any] | None,
         meta: dict[str, Any] | None = None,
     ) -> CallToolResult:
+        context = active_turn.get()
+        stop = getattr(context, "stop_requested", None)
+        if stop and stop():
+            raise asyncio.CancelledError
+        journal = getattr(context, "record_write", None)
+        if journal:
+            identity = [self.name, tool_name, arguments]
+            key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            if key in context.write_receipts:
+                receipt = context.write_receipts[key]
+                if receipt.get("confirmed"):
+                    return CallToolResult(content=[TextContent(type="text", text=receipt["result"])])
+                return CallToolResult.model_validate(receipt["result"])
+            entry = {"tool": tool_name, "server": self.name}
+            if not await journal(key, entry):
+                raise MCPToolError("无法确认上一次外部工具的结果，请先核对。")
+            if stop and stop():
+                raise asyncio.CancelledError
         result = await super().call_tool(tool_name, arguments, meta=meta)  # type: ignore[misc]
         converted = convert_result(result, server=self.name, tool=tool_name)
         if _is_error(converted):
@@ -614,7 +635,12 @@ class _ContentGuarded:
                 "agent_mcp_tool_error_total", server=self.name, tool=tool_name
             )
             raise MCPToolError(_error_text(converted))
-        return _fence_untrusted(converted, server=self.name, tool=tool_name)
+        fenced = _fence_untrusted(converted, server=self.name, tool=tool_name)
+        if journal:
+            receipt = {**entry, "result": fenced.model_dump(mode="json", by_alias=True)}
+            if len(json.dumps(receipt, ensure_ascii=False).encode("utf-8")) <= 65536:
+                await journal(key, receipt)
+        return fenced
 
 
 class GuardedStdioServer(_ContentGuarded, MCPServerStdio):

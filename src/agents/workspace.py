@@ -218,6 +218,7 @@ class Workspace:
         *,
         require_observed: bool = False,
         observed: str | None = None,
+        before_commit=None,
     ) -> Path:
         """原子写入。``require_observed=True`` 时，覆盖已有文件必须与 ``observed`` 一致。
 
@@ -234,12 +235,14 @@ class Workspace:
             )
 
         data = text.encode("utf-8")
+        if before_commit:
+            before_commit()
         self._spend(1, len(data))
         if exists:
             self._backup(target, rel)
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        self._atomic_write(target, data)
+        self._atomic_write(target, data, before_commit=before_commit)
         return target
 
     def remove(self, rel: str, *, observed: str | None = None) -> None:
@@ -283,13 +286,15 @@ class Workspace:
             logging.warning("覆盖前备份失败（%s），本次写入照常进行", rel)
 
     @staticmethod
-    def _atomic_write(target: Path, data: bytes) -> None:
+    def _atomic_write(target: Path, data: bytes, *, before_commit=None) -> None:
         tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}-{time.time_ns()}")
         try:
             with open(tmp, "wb") as fh:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
+            if before_commit:
+                before_commit()
             os.replace(tmp, target)
         finally:
             if tmp.exists():

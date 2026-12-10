@@ -54,8 +54,9 @@ except Exception:  # noqa: BLE001
 
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
+import anyio
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -63,7 +64,7 @@ from pydantic import BaseModel, field_validator
 from sse_starlette.sse import EventSourceResponse
 
 from src import observability
-from src.agents.approval import ResumeRequest
+from src.agents.approval import ResumeRequest, carried_context
 from src.agents.memory_index import make_index as make_memory_index
 from src.agents.memory_store import make_memory_store
 from src.prompts import PROMPT_VERSION
@@ -1524,24 +1525,7 @@ def _preflight(request: Request, session: str, tenant: str, user: str = "") -> N
 # ---------------------------------------------------------------------------
 # 为什么需要它
 # ----------
-# SSE 一断（弱网、切后台、代理超时），客户端手里只剩下"已经打到屏幕上的那半句"，
-# 除了从头重问一遍别无选择，而重问会**再花一次 token**。所以这一节只做一件事：
-# 把"这条会话现在进行到哪了"按客户端能用的形态暴露出来。
-#
-# 状态由**三份数据**拼出来，各回答一半，缺一份就会给出错误结论
-# ------------------------------------------------------------
-#   · **官方会话**（``session.load_items``）—— 这条会话说过什么。图退役之后它是
-#     **唯一**的对话历史来源，没有第二份；
-#   · **运行现场**（``run_store``，官方 ``RunState``）—— 有没有"跑到一半停下来等
-#     审批"的那一轮。只有它才谈得上"接着跑"；
-#   · **待审队列**（``_REVIEW_QUEUE``）—— ``manual`` 那类（跑偏 / 护栏拦下 /
-#     没产出）运行**已经结束**，只有这条记录，没有现场。
-#
-# ⚠️ 官方**只**在"运行中产生了 interruption"时提供可恢复的现场。客户端断流导致的
-# "跑了一半"没有现场（崩溃恢复官方刻意不管，``human_in_the_loop.md`` 明确要求生产
-# 应用自己做）。所以 ``status`` 里没有 "incomplete" 这一档，``/v1/chat/resume``
-# 对这种情况如实回 409 —— 假装能续的做法是**再跑一轮**，会把已经发出去的 token
-# 重发一遍、把已经落盘的资产再做一遍。
+# 无运行编号时返回历史、审批现场与待审队列汇总。带运行编号时同时查询该轮独立终态。
 _ROLE_MAP = {"human": "user", "ai": "assistant", "system": "system", "tool": "tool"}
 
 
@@ -1775,14 +1759,16 @@ class ChatReq(BaseModel):
 
 
 class SessionMessageReq(BaseModel):
-    """追加到会话的一句补充（**不触发运行**）。
-
-    与 ``ChatReq`` 的区别只有一处，但它在语义上是全部：``/v1/chat`` 是"开始一轮"，
-    本请求是"给正在跑的那一轮补一句"。所以它没有 thread_id 字段（在路径里）、
-    也不该被当成新任务 —— 见 ``POST /v1/sessions/{id}/messages`` 的说明。
-    """
+    """向指定运行追加补充或登记后续任务。登记时不启动新运行。"""
 
     message: str
+    run_id: str = ""
+    kind: Literal["steer", "after_turn"] = "steer"
+
+    @field_validator("run_id")
+    @classmethod
+    def _v_run_id(cls, value: str) -> str:
+        return _bounded(value.strip(), config.MAX_THREAD_ID_CHARS, "run_id")
 
     @field_validator("message")
     @classmethod
@@ -1807,9 +1793,17 @@ class ReviewReq(BaseModel):
 
 
 class ResumeReq(BaseModel):
-    """续跑请求体：只有 thread_id —— 要跑的内容早就存在运行现场里了。"""
+    """继续指定运行。排队任务还需要提供其序号。"""
 
     thread_id: str
+    run_id: str = ""
+    queued_seq: int | None = None
+    confirmed_write_keys: tuple[str, ...] = ()
+
+    @field_validator("run_id")
+    @classmethod
+    def _v_run_id(cls, value: str) -> str:
+        return _bounded(value.strip(), config.MAX_THREAD_ID_CHARS, "run_id")
 
     @field_validator("thread_id")
     @classmethod
@@ -2421,7 +2415,7 @@ async def _watch_disconnect(signal, produced, state):
         logging.debug("断连监听任务异常退出", exc_info=True)
 
 
-def _stopped_event(req_kind: str, produced) -> dict:
+def _stopped_event(req_kind: str, produced, *, resumable: bool = False) -> dict:
     """用户主动停下：计数 + 日志 + 生成 `stopped` 事件（**终止性**，其后没有 done）。
 
     与 `timeout` 的区别只有"谁按的"：一个是时限到了，一个是人叫停。两者对客户端
@@ -2437,20 +2431,25 @@ def _stopped_event(req_kind: str, produced) -> dict:
                     req_kind, chars)
     return _sse_json("stopped", {
         "produced_chars": chars,
-        # ⚠️ 恒为 False：停止之后**没有**可恢复的现场（官方只在"运行中产生了
-        # interruption"时才给 `RunState`，而被停下的一轮是运行被取消，不是工具在
-        # 等审批）。所以 `/v1/chat/resume` 对这条会话只会回 409。
-        # 以前这里写 True 是因为检查点停在节点边界上——那个前提已经不存在了。
-        "resumable": False,
+        "resumable": resumable,
     })
 
 
 async def _watch_stop(run_id: str, flag, state):
     """Stop the runner directly, including while the event stream is idle."""
     interval = 0.5 if not _RUNS.dsn else 2.0
+    next_heartbeat = time.monotonic() + 30
     while not flag.is_set():
         await asyncio.sleep(interval)
-        if await _off(_RUNS.stop_requested, run_id):
+        expired = False
+        if time.monotonic() >= next_heartbeat:
+            try:
+                expired = not await _off(_RUNS.heartbeat, run_id)
+            except Exception:
+                logging.exception("运行心跳续期失败：run=%s", run_id)
+                expired = True
+            next_heartbeat = time.monotonic() + 30
+        if expired or await _off(_RUNS.stop_requested, run_id):
             flag.set()
             task = state.get("runner")
             if task is not None and not task.done():
@@ -2781,8 +2780,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
     # 请求在生成器创建之前就结束，那一行登记永远没人清 —— 于是这个 thread
     # 之后每一次 `/stop` 都会打到一条早已不存在的运行上。
     # 放这里还顺带保证了"登记成功 ⇒ 确实开始跑了"。
-    if run_id:
-        await _off(_RUNS.begin, run_id, thread_id, tenant)
+    registered = bool(run_id and await _off(_RUNS.begin, run_id, thread_id, tenant))
     # 这一轮的运行上下文（租户、用户主体、语料目录、检索器工厂）。一次请求一份 ——
     # 不再像图那样"每个节点各建一份、再互相串引用"，因为一次请求**就是**一次运行。
     # `subject` 同时是长期记忆的归属键：它来自已验签凭证，与 `_SESSIONS.claim` 用的
@@ -2814,10 +2812,53 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
     # ``_watch_stop`` 里经线程池返回的结果（跨线程），而读它的既有事件循环里的
     # 主循环、也有它在 finally 里的收尾。threading.Event 两者都安全。
     stop = threading.Event() if run_id else None
+    closing = threading.Event()
     stop_watcher = None
     # `state` 用 dict 跨任务共享（生成器写 stream、watcher 读取后关闭）。
     # 断连标志不在这个 dict 里 —— 它在 `disconnect` 上，那个值由库的回调写。
     state = {"stream": None}
+    terminal = "disconnected"
+    review_source = ""
+    steering_sources = list(dict.fromkeys(filter(None, (getattr(turn, "steering_from", ""), run_id))))
+    if registered:
+        context.run_id = run_id
+        context.checkpoint = getattr(turn, "checkpoint", None)
+        review_source = getattr(turn, "steering_from", "") if req_kind == "review" else ""
+        recorded_steering = {}
+
+        async def read_steering():
+            result = []
+            for source in steering_sources:
+                messages = await _off(_RUNS.messages, source, thread_id)
+                result.extend({**item, "run_id": source}
+                              for item in messages if item["kind"] == "steer")
+            return result
+
+        async def save_checkpoint(checkpoint, steering):
+            await _off(_RUNS.update, run_id, thread_id, checkpoint=checkpoint,
+                       applied_steering=dict(steering))
+            for source, seq in steering.items():
+                if source != run_id and seq > recorded_steering.get(source, 0):
+                    await _off(_RUNS.mark_applied, source, thread_id, seq)
+            recorded_steering.update(steering)
+
+        async def record_write(key, entry):
+            return await _off(_RUNS.record_write, run_id, thread_id, key, entry)
+
+        context.read_steering = read_steering
+        context.save_checkpoint = save_checkpoint
+        context.record_write = record_write
+        context.stop_requested = lambda: (
+            stop.is_set() or closing.is_set() or bool(disconnect and disconnect.closed)
+        )
+
+    async def stopped_event():
+        try:
+            progress = await _off(_RUNS.progress, run_id, thread_id) if run_id else {}
+        except Exception:
+            logging.exception("读取停止检查点失败：run=%s", run_id)
+            progress = {}
+        return _stopped_event(req_kind, produced, resumable=_RUNS.resumable(progress))
     # 本次请求是否**成功完成**。它决定幂等键的收尾方式（标记完成 / 撤销），
     # 而这件事只在收尾那一刻才知道 —— 所以必须在 try 之外可见。
     succeeded = False
@@ -2833,7 +2874,12 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
 
     def _record(event: dict) -> dict:
         """登记一个即将下发的事件（供同键重试重放），并原样返回它。"""
-        nonlocal frame_bytes, truncated
+        nonlocal frame_bytes, truncated, terminal
+        terminal = {
+            "done": "completed" if terminal == "disconnected" else terminal,
+            "stopped": "stopped", "need_review": "awaiting_review",
+            "timeout": "timeout", "error": "failed", "budget_exceeded": "failed",
+        }.get(event.get("event"), terminal)
         if not idem_key or truncated:
             return event
         data = event.get("data")
@@ -2852,6 +2898,11 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
         return event
 
     try:
+        if req_kind == "resume" and not registered:
+            raise RuntimeError("续跑登记失败，未执行任务")
+        if review_source:
+            await _off(_RUNS.update, run_id, thread_id, review_source=review_source)
+            await _off(_RUNS.update, review_source, thread_id, continued_by=run_id)
         if disconnect is not None:
             watcher = asyncio.create_task(
                 _watch_disconnect(disconnect, produced, state))
@@ -2877,6 +2928,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             except StopAsyncIteration:
                 break
             except TimeoutError:
+                closing.set()
                 # 总时限耗尽：**终止性**返回（不查状态、不补 done）—— 收尾那几步
                 # 同样是 IO（写待审队列、结算配额），继续等下去等于没有时限。
                 if not produced:
@@ -2953,11 +3005,8 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
         if stop is not None and stop.is_set():
             # 用户主动停下：**终止性**返回。不查状态、不入队、不补 done ——
             # 那三件事都属于"这一轮要正常收尾"，而停止的含义正好是不收尾。
-            # ⚠️ 这里**没有**可恢复的现场：运行是被取消的，官方不会为取消产出
-            # `RunState`（只对 interruption 产）。所以 `stopped` 事件里
-            # `resumable` 恒为 False，客户端不该把它当成"稍后能接着跑"。
             succeeded = True
-            yield _record(_stopped_event(req_kind, produced))
+            yield _record(await stopped_event())
             return
 
         # ---- 这一轮的结论 ----
@@ -3078,6 +3127,8 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
         verdict = outcome.fallback
         outcome_kind = (verdict.outcome if verdict is not None else "") or ""
         if outcome_kind and outcome_kind != "delivered":
+            if outcome_kind in ("partial", "failed"):
+                terminal = outcome_kind
             yield _record(_sse_json("task_outcome", {
                 "outcome": outcome_kind,
                 "reason": (verdict.reason if verdict is not None else "") or "",
@@ -3140,7 +3191,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             # RuntimeError("already running") / 上游自己的取消异常）。它们全都是
             # **预期内**的：当成流故障记会污染错误率，正好掩盖真实故障。
             succeeded = True
-            yield _record(_stopped_event(req_kind, produced))
+            yield _record(await stopped_event())
             return
         if disconnect is not None and disconnect.closed:
             # 客户端已走：上游被取消是**预期行为**而非真故障；而且此时也没人收
@@ -3152,6 +3203,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             logging.exception("%s 流异常", req_kind)
             yield _record({"event": "error", "data": _client_error(e)})
     finally:
+        closing.set()
         # 先停监听任务，再关上游 —— 反序会留下竞态（watcher 可能在关闭后又关一次）。
         if watcher is not None:
             watcher.cancel()
@@ -3171,14 +3223,6 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             except Exception:  # noqa: BLE001
                 logging.debug("等待停止监听退出时异常", exc_info=True)
 
-        # 登记行必须**无论成败**都删掉：留下一行会让这个 thread 下一次运行
-        # "看起来已经在跑"，而 `/stop` 会打到那次新运行上（误停下一轮）。
-        if run_id:
-            try:
-                await _off(_RUNS.finish, run_id)
-            except Exception:  # noqa: BLE001  清理失败不该覆盖真实结果
-                logging.debug("清理运行登记失败：run=%s", run_id, exc_info=True)
-
         # 显式关闭上游生成器。`async for` 里 break 只是跳出循环，生成器本身要等
         # GC 才被关闭 —— 那段时间底层 LLM 调用仍在跑（这正是"断连了还在计费"的
         # 另一半原因）。主动 aclose 才能把取消真正传导下去。
@@ -3187,6 +3231,19 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                 await stream.aclose()
             except Exception:  # noqa: BLE001  关闭期异常不该覆盖真实结果
                 logging.debug("关闭上游流时出现异常（已忽略）", exc_info=True)
+
+        if run_id:
+            try:
+                # Starlette cancels disconnected response tasks within an AnyIO cancel scope.
+                with anyio.CancelScope(shield=True):
+                    await _off(_RUNS.finish, run_id, retain=True, status=terminal,
+                               partial="".join(produced)[:65536])
+                    if terminal == "completed" and req_kind == "review" and registered:
+                        source = review_source
+                        while source:
+                            source = await _off(_RUNS.complete_review, source, thread_id)
+            except Exception:
+                logging.exception("保存运行终态失败：run=%s", run_id)
 
         # 计费结算：把请求开始时**预占**的额度换成实际消耗（无论成功/中断/断连都算）。
         # 用 settle 而不是 add：预占与实际之间有差额，不结算就等于把差额永久计入用量
@@ -3224,7 +3281,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
         if idem_key:
             if succeeded:
                 if not await _off(_IDEMPOTENCY.finish, tenant, idem_key, idem_fp,
-                                  _render_idem_payload(frames, truncated),
+                                  _render_idem_payload(frames, truncated, run_id=run_id),
                                   subject=subject):
                     metrics.inc("idempotency_truncated_total")
             else:
@@ -3279,11 +3336,11 @@ def _idempotency_problem(status: int, title: str, detail: str) -> JSONResponse:
                         media_type="application/problem+json", headers=headers)
 
 
-def _render_idem_payload(frames: list, truncated: bool) -> str | None:
+def _render_idem_payload(frames: list, truncated: bool, *, run_id: str = "") -> str | None:
     """把登记下来的事件序列成可重放的正文；`truncated` 时返回 None。"""
     if truncated:
         return None
-    return json.dumps({"pv": PROMPT_VERSION, "frames": frames},
+    return json.dumps({"pv": PROMPT_VERSION, "frames": frames, "run_id": run_id},
                       ensure_ascii=False, separators=(",", ":"))
 
 
@@ -3316,7 +3373,9 @@ def _replay_from_idem_payload(payload: str | None) -> "EventSourceResponse | Non
     # 响应头标出来是重放：客户端据此知道"没有新生成"，运维/网关日志据此
     # 区分"这次请求真的花了 token"与"只是把上次的结果又发了一遍"。
     return EventSourceResponse(_iter(), headers={"X-Prompt-Version": pv,
-                                                 "Idempotency-Replayed": "true"})
+                                                 "Idempotency-Replayed": "true",
+                                                 **({"X-Agent-Run-Id": rec["run_id"]}
+                                                    if rec.get("run_id") else {})})
 
 
 def _replay_json_from_idem_payload(payload: str | None) -> "JSONResponse | None":
@@ -4388,9 +4447,17 @@ async def review_v1(req: ReviewReq, request: Request,
 
     # Reserve before claiming so quota rejection leaves the checkpoint available.
     reserved = await _off(_reserve_quota, tenant, ident.user, gate.key)
+    steering_from, changed = "", False
     if held:
         claimed = False
         try:
+            carried = carried_context(held["snapshot"])
+            steering_from = str(carried.get("run_id") or "")
+            if steering_from:
+                steering = await _off(_RUNS.seal_review, steering_from, req.thread_id)
+                applied = carried.get("applied_steering", {})
+                changed = any(item["kind"] == "steer" and item["seq"] > applied.get(steering_from, 0)
+                              for item in steering)
             claimed = await _off(run_store.claim, req.thread_id, held["snapshot"])
         except Exception as exc:
             logging.exception("领取审核现场失败：session=%s", req.thread_id)
@@ -4445,10 +4512,11 @@ async def review_v1(req: ReviewReq, request: Request,
     if held:
         turn = TurnRequest(
             prompt="", thread_id=req.thread_id, tenant=_retrieval_tenant(ident),
+            steering_from=steering_from,
             resume=ResumeRequest(
                 snapshot=held["snapshot"],
-                approved=(req.action == "accept"),
-                reason=req.feedback or "",
+                approved=(req.action == "accept" and not changed),
+                reason=req.feedback or ("用户补充了要求，先按补充重新核对审批动作。" if changed else ""),
             ),
         )
     elif req.action == "accept":
@@ -4504,7 +4572,8 @@ def list_reviews(request: Request, limit: int = 50,
 @v1.get("/sessions/{thread_id}")
 async def session_state_v1(thread_id: str, request: Request,
                            x_tenant_id: str = Header(default=""),
-                           authorization: str = Header(default="")):
+                           authorization: str = Header(default=""),
+                           run_id: str = ""):
     """GET /v1/sessions/{thread_id}：取会话的**持久化状态快照**（断点续传的基础）。
 
     thread_id: 会话 id（路径参数）。
@@ -4537,6 +4606,27 @@ async def session_state_v1(thread_id: str, request: Request,
     record = await _off(_REVIEW_QUEUE.record, thread_id)
     history = await agent_session.load_items(thread_id)
     view = _session_view(thread_id, held=held, record=record, messages=history)
+    if run_id:
+        if len(run_id) > config.MAX_THREAD_ID_CHARS:
+            raise HTTPException(status_code=422, detail="运行编号过长")
+        progress = await _off(_RUNS.progress, run_id, thread_id)
+        if not progress:
+            raise HTTPException(status_code=404, detail="运行不存在")
+        status = progress["status"]
+        applied = progress.get("applied_steering", {}).get(run_id, 0)
+        resumable = status in ("stopped", "disconnected", "timeout", "failed", "interrupted", "partial")
+        view.update(status=status, resumable=resumable and _RUNS.resumable(progress),
+                    run_id=run_id, partial=progress.get("partial", ""),
+                    continued_by=progress.get("continued_by"),
+                    writes=list(progress.get("writes", {}).values()),
+                    uncertain_writes=[{**entry, "key": key}
+                                      for key, entry in progress.get("uncertain_writes", {}).items()],
+                    supplements=[{**{k: v for k, v in item.items() if not k.startswith("_")}, "state": (
+                        "started" if item.get("started_by") else
+                        "queued" if item["kind"] == "after_turn" else
+                        "applied" if item["seq"] <= applied else
+                        "next_turn" if status == "completed" else "received"
+                    )} for item in progress.get("messages", [])])
     if view["status"] == "unknown":
         raise HTTPException(status_code=404, detail="会话不存在")
     return view
@@ -4609,6 +4699,8 @@ async def session_message_v1(thread_id: str, req: SessionMessageReq, request: Re
     text = req.message.strip()
     if not text:
         raise HTTPException(status_code=400, detail="message 不能为空")
+    if req.kind == "after_turn" and not req.run_id:
+        raise HTTPException(status_code=400, detail="排队任务需要指定运行编号")
 
     # 延迟导入：`src.agents.*` 依赖官方 SDK，没装 SDK 的环境连图都建不起来，
     # 不能出现在模块级 import 里（与其它 agent 相关导入同一条纪律）。
@@ -4616,7 +4708,7 @@ async def session_message_v1(thread_id: str, req: SessionMessageReq, request: Re
     from src.agents import chat_data, supplements
 
     session = agent_session.session_for(thread_id)
-    if session is None:
+    if session is None and (not req.run_id or _RUNS.dsn):
         # 没有会话后端就没有第 2/3 档，只剩"当次运行"这一档 —— 而这一档随时会因
         # 进程重启/换副本而丢。与其给一个"补上了"的假象，不如明确告诉调用方存不下。
         raise HTTPException(
@@ -4628,17 +4720,31 @@ async def session_message_v1(thread_id: str, req: SessionMessageReq, request: Re
     # 键重试就会被自己的 409「正在处理中」挡住 —— 而实际上没有任何东西在处理它。
     gate = await _off(_idempotency_gate, ident.tenant, "session_message",
                       idempotency_key,
-                      {"thread_id": thread_id, **req.model_dump()},
+                      {"thread_id": thread_id, **req.model_dump(exclude_defaults=True)},
                       ident.user, _replay_json_from_idem_payload)
     if gate.response is not None:
         return gate.response
 
     try:
         text = await chat_data.externalize(text, session=session, tenant=ident.tenant, owner=ident.user)
+        if req.run_id:
+            seq = await _off(_RUNS.append_message, req.run_id, thread_id,
+                             {"kind": req.kind, "message": text},
+                             idem_key=gate.key, fingerprint=gate.fp)
+            if seq is None:
+                raise HTTPException(status_code=409, detail="目标运行已结束、不存在或补充已达上限")
+            body = {"thread_id": thread_id, "run_id": req.run_id, "accepted": True,
+                    "seq": seq, "state": "queued" if req.kind == "after_turn" else "received"}
+            await _off(_IDEMPOTENCY.finish, ident.tenant, gate.key, gate.fp,
+                       json.dumps(body, ensure_ascii=False), subject=gate.subject)
+            return body
         line = f"{supplements.PREFIX}{text}"
         # ⚠️ 这是**异步**方法（官方 Session 协议），必须 await —— 漏掉的话拿到的
         # 是一个从未被 await 的协程，写入不会发生，而接口照样返回 accepted。
         await session.add_items([{"role": "user", "content": line}])
+    except HTTPException:
+        await _off(_release_idem_gate, gate, ident.tenant)
+        raise
     except Exception as e:  # noqa: BLE001  后端抖动 / 表缺失
         # 失败**不占用**键（见 idempotency.py 的"失败与未完成不占用键"）：
         # PG 抖动一次不该让这个键在 TTL 内不可用，而客户端的重试完全正确。
@@ -4677,16 +4783,14 @@ async def session_stop_v1(thread_id: str, request: Request,
     它停的是"**某一次运行**"，不是"这个会话"。差别在于竞态：如果按会话判，
     任务刚跑完、停止请求才到 ⇒ 标记留下 ⇒ 下一轮一开始就被停，用户看到的是
     "刚发出去就被打断"，且没有任何线索可查。按 ``run_id`` 就没有这个窗口 ——
-    运行结束即删登记行，请求到达时找不到就是找不到。
+    运行结束后封闭停止入口，仍可查看本轮终态。
 
     停下之后是什么状态
     ----------------
       · **已经产出的正文照常保留**（不是作废）；
       · SSE 收到一个 **`stopped`** 事件，它是**终止性**的（其后没有 `done`）——
         客户端必须能区分"被停了"与"网络断了"，因为前者不该自动重试；
-      · **没有可恢复的现场**：运行是被取消的，而官方只对"工具在等审批"这种
-        interruption 产出 `RunState`。所以 `stopped` 事件里 `resumable` 恒为
-        False，`POST /v1/chat/resume` 对这条会话只会回 409（它要求重发消息）；
+      · 有安全检查点时，`stopped` 会标出可继续状态；
       · 计费按已产出结算（与断连同一条路径）。
 
     为什么不能只靠"客户端断开"
@@ -4738,6 +4842,7 @@ async def _purge_thread(thread_id: str) -> dict:
 
     单项失败**不上抛**：删除是幂等的，明细里如实回报比让整个请求失败有用。
     """
+    await _off(_RUNS.purge, thread_id)
     deleted = {
         "run_state": await _delete_thread_state(thread_id),
         # agent 侧那份跨轮历史（另一份数据，见 _delete_agent_session）。
@@ -4806,40 +4911,20 @@ async def chat_resume_v1(req: ResumeReq, request: Request,
                          x_tenant_id: str = Header(default=""),
                          authorization: str = Header(default=""),
                          idempotency_key: str = Header(default="", alias="Idempotency-Key")):
-    """POST /v1/chat/resume：续跑一条**被打断**的会话（SSE，事件与 /v1/chat 相同）。
-
-    req: 请求体 ResumeReq，只有 thread_id —— 要跑的内容早就存在运行现场里了。
-    x_tenant_id: 同 /v1/chat。
-    idempotency_key: 同 /v1/chat（续跑同样是一次真实生成，重试代价一样大）。
-
-    语义：现场（官方 ``RunState``）记的是"某个工具在等审批"那一刻，所以续跑是
-    **从那一步接着走**，不是"接上上次的半个 token"。对客户端而言是"把这次回答
-    继续流完"，拿到的是完整、自洽的正文。
-
-    两种状态各自该走哪条路：
-        有现场（等人审）→ 409，提示调 POST /v1/review（要人的决定，不是续跑）；
-        没有现场        → 409，说明断流后请重发消息。
-
-    ⚠️ 第二条**不是**"本轮已收尾"的同义词，这是最容易被误读的一处：官方只在
-    运行中产生 interruption 时才给现场，**客户端断流 / 请求超时都不产生现场**。
-    那类崩溃恢复官方刻意不管（``human_in_the_loop.md`` 明确要求生产应用自己提供
-    恢复与副作用对账）。所以这里如实回 409 并指路"重发消息"，而不是假装能续 ——
-    假装能续的做法是**再跑一轮**，会把已经发出去的 token 重发一遍、把已经落盘的
-    资产再做一遍。
-
-    ⚠️ 为什么不做成"自动判断后用一条接口搞定一切"：把"要人的决定"和"机器能自己跑完"
-    混在一个接口里，客户端就无法区分"我需要弹审核界面"和"我可以直接继续" ——
-    而这正是 human-in-the-loop 里唯一必须由人做的分支。宁可让客户端多判断一次。
-    """
+    """从指定运行的安全断点继续，或领取已结束运行的队首任务。待审批仍走审核入口。"""
     ident = await _off(_authenticate, x_tenant_id, authorization)
     tenant = ident.tenant
     await _off(_preflight, request, session=req.thread_id, tenant=tenant, user=ident.user)
+    if req.queued_seq is not None and (not req.run_id or req.queued_seq < 1):
+        raise HTTPException(status_code=422, detail="排队序号需要大于零并指定运行编号")
+    if req.confirmed_write_keys and (req.queued_seq or not req.run_id or len(req.confirmed_write_keys) > 64):
+        raise HTTPException(status_code=422, detail="核对结果只能随指定运行的续跑请求提交")
 
     # ⚠️ 幂等闸门排在状态检查之前 —— 与 `/review` 同一个修正（理由见那里的长注释）：
     # 续跑成功后现场就被消费掉了，于是"同一个键重试"拿到的会是 409
     # "没有可续跑的运行现场"，而不是上一次结果的**重放**。
     gate = await _off(_idempotency_gate, tenant, "resume", idempotency_key,
-                      req.model_dump(), ident.user)
+                      req.model_dump(exclude_defaults=True), ident.user)
     if gate.response is not None:
         return gate.response
 
@@ -4851,16 +4936,49 @@ async def chat_resume_v1(req: ResumeReq, request: Request,
         raise HTTPException(status_code=409,
                             detail="该会话正在等待人工审核，请调用 POST /v1/review")
 
-    # ⚠️ 官方**只**在"运行中产生了 interruption"时提供可恢复的现场（``RunState``）。
-    # 客户端断流 / 请求超时导致的"跑到一半"没有现场 —— 那类崩溃恢复官方刻意不管，
-    # 明确写明"生产应用必须自己提供恢复与副作用对账"（``human_in_the_loop.md``）。
-    # 所以这里如实回 409，而不是假装能续：假装能续的做法是**再跑一轮**，
-    # 那会把已经发出去的 token 重发一遍、把已经落盘的资产再做一遍。
+    if req.run_id:
+        reserved = await _off(_reserve_quota, tenant, ident.user, gate.key)
+        new_run_id = uuid.uuid4().hex
+        claimed = None
+        try:
+            if req.queued_seq is None:
+                from src.agents.tools import _matches_artifact
+
+                progress = await _off(_RUNS.progress, req.run_id, req.thread_id)
+                if (progress or {}).get("status") in (
+                    "stopped", "timeout", "disconnected", "interrupted", "failed", "partial"
+                ):
+                    for key, entry in progress.get("uncertain_writes", {}).items():
+                        if entry.get("artifact") and await _off(_matches_artifact, entry):
+                            await _off(_RUNS.record_write, req.run_id, req.thread_id, key,
+                                       {**entry, "result": entry["expected_result"]})
+            claimed = await _off(_RUNS.claim_continuation, req.run_id, req.thread_id,
+                                 new_run_id, queued_seq=req.queued_seq, confirmed=req.confirmed_write_keys)
+        except Exception as exc:
+            logging.exception("读取续跑现场失败：run=%s", req.run_id)
+            raise HTTPException(status_code=503, detail="暂时无法读取续跑现场") from exc
+        finally:
+            if not claimed:
+                await _off(_release_idem_gate, gate, tenant)
+                await _off(_QUOTA.settle, tenant, reserved, 0, subject=ident.user)
+        if not claimed:
+            raise HTTPException(status_code=409, detail="当前没有可领取的安全断点或队首任务")
+        checkpoint = claimed.get("checkpoint")
+        if checkpoint is not None:
+            checkpoint = {**checkpoint, "writes": claimed.get("writes", {})}
+        turn = TurnRequest(
+            prompt=claimed.get("message", ""), thread_id=req.thread_id,
+            tenant=_retrieval_tenant(ident), checkpoint=checkpoint,
+            steering_from=req.run_id if checkpoint else "",
+        )
+        return _sse(turn, "resume", tenant=tenant, subject=ident.user,
+                    thread_id=req.thread_id, budget=RequestBudget(_QUOTA.request_limit),
+                    reserved=reserved, idem_key=gate.key, idem_fp=gate.fp, run_id=new_run_id)
+
     await _off(_release_idem_gate, gate, tenant)
     raise HTTPException(
         status_code=409,
-        detail="该会话没有可续跑的运行现场（断流后请重发消息；带同一个 "
-               "Idempotency-Key 会重放上次的结果）")
+        detail="请指定运行编号后查询可恢复状态。原请求的 Idempotency-Key 可重放已保存的事件。")
 
 
 app.include_router(v1)

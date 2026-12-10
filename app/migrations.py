@@ -52,7 +52,7 @@ from dataclasses import dataclass
 #: ⚠️ 这里忘了改不会报错：``--status`` 会显示 pending 为空（"可以部署"），
 #: 而老库里 v10/v11 的两张表永远建不出来 —— 上线后第一次压缩/第一次写记忆才炸。
 #: 守卫：``tests/test_retention.py::test_schema_version_matches_the_latest_migration``。
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 #: 迁移元表。**这份 DDL 必须内联**：它是"记录其他迁移的工具"，不能被别的迁移依赖。
 _MIGRATIONS_TABLE = (
@@ -409,6 +409,7 @@ MIGRATIONS: tuple = (
     Migration(14, "agent_history_compactions 历史读取边界", _m14_compaction_boundary),
     Migration(15, "agent_chat_data 会话原文引用", _m15_chat_data),
     Migration(16, "review_queue 执行记录", _m2_review_queue),
+    Migration(17, "agent_runs 可恢复检查点与运行状态", _m9_run_control_table),
 )
 
 

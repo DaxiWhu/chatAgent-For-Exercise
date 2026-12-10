@@ -48,7 +48,7 @@ def requested_sources(goal: str) -> set[str]:
 
 
 def required_quarter(context: Any, paths: list[str]) -> int | None:
-    sources = requested_sources(context.goal) | context.required_table_sources
+    sources = context.required_table_sources or requested_sources(context.goal)
     if len(sources) == 1 and sources <= {source_path(path) for path in paths}:
         return context.required_table_quarter or quarter_from(context.goal)
     return None
@@ -68,7 +68,8 @@ def scoped_total(goal: str, output: str, op: str) -> str | None:
 
 
 def issue(context: Any, *, check_plan: bool, answer: str = "") -> tuple[str, str] | None:
-    missing = (requested_sources(context.goal) | getattr(context, "required_table_sources", set())) - context.queried_sources
+    sources = getattr(context, "required_table_sources", set()) or requested_sources(context.goal)
+    missing = sources - context.queried_sources
     if missing:
         return "missing_source", "缺少指定源表的完整查询结果。请先查询：" + "、".join(sorted(missing))
     requested_assets = requested_text_assets(context.goal)
