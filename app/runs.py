@@ -156,6 +156,26 @@ class RunStore:
             row = self._mem.get(thread_id)
             return dict(row) if row is not None else None
 
+    def claim(self, thread_id: str, snapshot: str) -> bool:
+        """Atomically consume the snapshot examined by the reviewer."""
+        if not self.enabled or not thread_id or not snapshot:
+            return False
+        if self.dsn:
+            with self._connect() as conn:
+                self._ensure_schema(conn)
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM agent_run_state WHERE thread_id=%s AND snapshot=%s",
+                        (thread_id, snapshot),
+                    )
+                    return cur.rowcount > 0
+        with self._lock:
+            row = self._mem.get(thread_id)
+            if row is None or row["snapshot"] != snapshot:
+                return False
+            del self._mem[thread_id]
+            return True
+
     def drop(self, thread_id: str) -> bool:
         """删掉一份现场。**恢复之后必须调用** —— 现场只能用一次（见模块 docstring）。"""
         if not self.enabled or not thread_id:

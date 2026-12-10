@@ -121,6 +121,20 @@ def test_stop_endpoint_marks_the_running_run(client):
     assert M._RUNS.stop_requested("r-live") is True
 
 
+def test_stop_endpoint_accepts_a_specific_run(client):
+    import app.main as app
+
+    thread_id = "T-stop-exact"
+    _claim(thread_id)
+    app._RUNS.begin("old", thread_id)
+    app._RUNS.begin("new", thread_id)
+    response = client.post(f"/v1/sessions/{thread_id}/stop", params={"run_id": "old"})
+    assert response.json()["run_id"] == "old"
+    assert not app._RUNS.stop_requested("new")
+    app._RUNS.finish("old")
+    assert client.post(f"/v1/sessions/{thread_id}/stop", params={"run_id": "old"}).status_code == 409
+
+
 def test_stop_endpoint_requires_auth():
     try:
         from fastapi.testclient import TestClient
@@ -209,3 +223,54 @@ def test_stream_without_run_id_cannot_be_stopped(monkeypatch):
     events = asyncio.run(asyncio.wait_for(_scenario(), timeout=20))
 
     assert not any(ev.get("event") == "stopped" for ev in events)
+
+
+def test_stop_targets_only_the_selected_run(control):
+    control.begin("old", "thread")
+    control.begin("new", "thread")
+    assert control.request_stop("thread", run_id="old") == "old"
+    assert control.request_stop("thread", run_id="old") == "old"
+    control.finish("old")
+    assert control.request_stop("thread", run_id="old") is None
+    assert not control.stop_requested("new")
+
+
+@pytest.mark.parametrize("first_chunk", [False, True])
+def test_stop_cancels_the_runner_without_waiting_for_more_output(monkeypatch, first_chunk):
+    import app.main as app
+
+    control = RunControl(dsn="")
+    monkeypatch.setattr(app, "_RUNS", control)
+
+    async def scenario():
+        waiting = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def quiet_turn(req, *, context, on_text, trace_metadata=None):
+            if first_chunk:
+                await on_text("已经发出", "call")
+            waiting.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+                await on_text("迟到的正文", "call")
+
+        monkeypatch.setattr(app, "run_turn", quiet_turn)
+        stream = app._stream_run(
+            app.TurnRequest(prompt="hi", thread_id="thread"), "chat",
+            thread_id="thread", run_id="quiet",
+        )
+        async def consume():
+            return [event async for event in stream]
+
+        task = asyncio.create_task(consume())
+        await waiting.wait()
+        assert control.request_stop("thread", run_id="quiet") == "quiet"
+        events = await task
+        assert cancelled.is_set()
+        return [event["event"] for event in events]
+
+    assert asyncio.run(asyncio.wait_for(scenario(), 4)) == (
+        ["token", "stopped"] if first_chunk else ["stopped"]
+    )

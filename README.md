@@ -158,7 +158,7 @@ pytest tests/ -q
 | POST | `/v1/chat/resume` | **续跑停在审批上的运行**（SSE，事件同 `/v1/chat`）。body：`{thread_id}`。⚠️ 当前**恒回 409**：官方只在「产生 interruption」时给可恢复现场，而本项目唯一的中断点就是交付审批 ⇒ 那就该走 `/v1/review`；断流 / 超时那一类没有现场（官方明确写明留给应用自己），如实回 409 并指路「重发消息」 |
 | GET | `/v1/sessions/{thread_id}` | **会话状态快照**。纯读、幂等，返回 `status` / `resumable` / `draft` / `messages` / `citations` / `pending_review` |
 | POST | `/v1/sessions/{thread_id}/messages` | **任务执行中补一句话**（不触发运行、不占配额、无 SSE）。body：`{message}`。生效时机：本次运行的下一次模型调用 → 下一个 agent 节点 → 下一轮。支持 `Idempotency-Key`（重试不会写两遍）。会话后端不可用时 503（那份补充存不下来） |
-| POST | `/v1/sessions/{thread_id}/stop` | **停掉正在跑的那一次运行**。停止后 SSE 收到终止性的 `stopped` 事件（其后无 `done`），已产出正文保留。⚠️ 停止是**取消**，官方不会为取消产出可恢复现场 ⇒ `stopped` 里的 `resumable` 恒为 false。当前没有在跑的任务返回 409；重复调用幂等 |
+| POST | `/v1/sessions/{thread_id}/stop` | 请求停止运行。客户端可把聊天或审核 SSE 响应头 `X-Agent-Run-Id` 的值作为查询参数 `run_id`，明确指定要停的那一次。省略时沿用旧客户端的「停止当前最新运行」行为。接口成功表示请求已受理，收到终止性的 `stopped` 事件才表示本轮已收流。已发送正文保留，`resumable` 为 false。指定运行已结束或找不到时返回 409。 |
 | POST | `/v1/review` | 人工审核 resume。body：`{thread_id, action: "accept"\|"revise", feedback}`。非审核态返回 409 |
 | GET | `/v1/reviews` | 待人工审核队列（分页列举，含草稿摘要与评分） |
 | GET | `/health` | 兼容旧路径，等价于 `/health/live`，恒返回 `{"status":"ok"}` |

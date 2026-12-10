@@ -555,7 +555,8 @@ app.add_middleware(RequestContextMiddleware, enabled=config.METRICS_ENABLED)
 app.add_middleware(CORSMiddleware,
                    allow_origins=config.CORS_ALLOW_ORIGINS,
                    allow_credentials=False,
-                   allow_methods=["*"], allow_headers=["*"])
+                   allow_methods=["*"], allow_headers=["*"],
+                   expose_headers=["X-Agent-Run-Id"])
 
 
 # ---------------------------------------------------------------------------
@@ -2444,45 +2445,18 @@ def _stopped_event(req_kind: str, produced) -> dict:
     })
 
 
-async def _watch_stop(run_id: str, flag, produced, state):
-    """独立任务：轮询"这次运行要不要停"，一旦要停就**尽力**关掉上游。
-
-    为什么也必须是独立任务（与 `_watch_disconnect` 同一条理由）
-    ------------------------------------------------------
-    主循环只在"上游产出 chunk"时才转一圈。上游限流重试、连接挂死时循环体一次都不
-    执行 —— 那时"检查停止标志"永远没机会发生，用户点了停止却像没点一样。
-
-    为什么轮询间隔按后端分档
-    ----------------------
-    内存后端是一次字典读（微秒级），可以密一点；PG 后端是**一次远程查询**，
-    0.5s 一次会把连接池当计数器用。跨副本的停止延迟 2s 是刻意的取舍：
-    真正在意毫秒级的是同副本的那条路（用户与任务通常落在同一个入口）。
-
-    ⚠️ 关流这一步是"尽力"，不是保证：主循环可能正在驱动这个生成器，
-    并发 `aclose()` 会撞上 asyncio 的 "asynchronous generator is already running"。
-    这里吞掉该异常 —— 真正的收尾在生成器自己的 `finally` 里。
-    """
+async def _watch_stop(run_id: str, flag, state):
+    """Stop the runner directly, including while the event stream is idle."""
     interval = 0.5 if not _RUNS.dsn else 2.0
-    try:
-        while True:
-            await asyncio.sleep(interval)
-            if flag.is_set():
-                return
-            if await _off(_RUNS.stop_requested, run_id):
-                flag.set()
-                logging.warning("收到停止请求：run=%s 已产出 %d 段，正在收手上游",
-                                run_id, len(produced))
-                stream = state.get("stream")
-                if stream is not None:
-                    try:
-                        await stream.aclose()
-                    except Exception:  # noqa: BLE001  含"已在运行"竞态
-                        logging.debug("停止时关闭上游流出现异常（已忽略）", exc_info=True)
-                return
-    except asyncio.CancelledError:
-        raise
-    except Exception:  # noqa: BLE001  监听任务出问题不该影响本次生成
-        logging.debug("停止监听任务异常退出", exc_info=True)
+    while not flag.is_set():
+        await asyncio.sleep(interval)
+        if await _off(_RUNS.stop_requested, run_id):
+            flag.set()
+            task = state.get("runner")
+            if task is not None and not task.done():
+                task.cancel()
+            logging.info("收到停止请求：run=%s", run_id)
+            return
 
 
 #: 在途的后台压缩任务。**必须持有引用** —— `asyncio.create_task` 的返回值只被
@@ -2553,7 +2527,7 @@ def _spawn_history_compaction(thread_id: str, owner_key: str = "") -> None:
     task.add_done_callback(_on_compact_done)
 
 
-async def _turn_events(turn, context, out: dict):
+async def _turn_events(turn, context, out: dict, state: dict):
     """跑一轮官方 agent 运行，把正文增量当成"流"逐段吐出。
 
     为什么用队列桥接
@@ -2640,9 +2614,10 @@ async def _turn_events(turn, context, out: dict):
                 # 会一个 plan 事件都不发 —— 客户端就永远看不到计划。
                 with contextlib.suppress(Exception):
                     await _push_plan()
-                queue.put_nowait(sentinel)
 
     task = asyncio.create_task(_drive())
+    state["runner"] = task
+    task.add_done_callback(lambda _: queue.put_nowait(sentinel))
     plan_task = asyncio.create_task(_watch_plan())
     try:
         while True:
@@ -2882,8 +2857,8 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                 _watch_disconnect(disconnect, produced, state))
         if stop is not None:
             stop_watcher = asyncio.create_task(
-                _watch_stop(run_id, stop, produced, state))
-        stream = _turn_events(turn, context, outcome_box)
+                _watch_stop(run_id, stop, state))
+        stream = _turn_events(turn, context, outcome_box, state)
         state["stream"] = stream
         # 手工迭代（而不是 `async for`）：只有显式拿到 `__anext__`，才能把**每一次
         # 等待**都交给 `deadline.run` —— 而"上游一直不返回"正是唯一需要总时限的
@@ -2921,6 +2896,8 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                         }))
                 yield _record(_timeout_event(req_kind, deadline, produced))
                 return
+            if stop is not None and stop.is_set():
+                break
             if kind == "plan":
                 # 计划事件**不属于正文**：不记 TTFT、不占 token 预算、不进 `produced`。
                 # 它只是让客户端把"要做哪几步、做到哪了"画出来 —— 把它混进正文流，
@@ -2979,6 +2956,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             # ⚠️ 这里**没有**可恢复的现场：运行是被取消的，官方不会为取消产出
             # `RunState`（只对 interruption 产）。所以 `stopped` 事件里
             # `resumable` 恒为 False，客户端不该把它当成"稍后能接着跑"。
+            succeeded = True
             yield _record(_stopped_event(req_kind, produced))
             return
 
@@ -3127,6 +3105,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
                 "accomplished": list(verdict.accomplished) if verdict is not None else [],
                 "unfinished": list(verdict.unfinished) if verdict is not None else [],
                 "history_reference": getattr(context, "step_history_ref", ""),
+                "requires_snapshot": outcome.review_reason == "needs_review",
             }
             item = {
                 "thread_id": session_id,
@@ -3160,6 +3139,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
             # 停下时上游是被 `aclose()` 打断的，冒出来的形态很杂（StopAsyncIteration /
             # RuntimeError("already running") / 上游自己的取消异常）。它们全都是
             # **预期内**的：当成流故障记会污染错误率，正好掩盖真实故障。
+            succeeded = True
             yield _record(_stopped_event(req_kind, produced))
             return
         if disconnect is not None and disconnect.closed:
@@ -3527,7 +3507,8 @@ def _sse(turn, req_kind: str, *, tenant: str, subject: str = "",
         # 颗粒度正好是需要的那个：一条回答 = 一个响应 = 一个版本号，
         # 客户端、网关访问日志、抓包都能记下来。线上答得不好时，
         # "这条是 1.0.0 生成的、那条是 1.0.1 生成的"可被直接核对。
-        headers={"X-Prompt-Version": PROMPT_VERSION},
+        headers={"X-Prompt-Version": PROMPT_VERSION,
+                 **({"X-Agent-Run-Id": run_id} if run_id else {})},
     )
 
 
@@ -4398,9 +4379,28 @@ async def review_v1(req: ReviewReq, request: Request,
     # 信意图会让端点去恢复一条不存在的运行。
     record = await _off(_REVIEW_QUEUE.record, req.thread_id)
     held = await _off(run_store.load, req.thread_id)
-    if not (held or (record and record.get("status") == "pending")):
+    execution = (record or {}).get("execution") or {}
+    if not held and ((record or {}).get("status") != "pending"
+                     or execution.get("requires_snapshot")
+                     or execution.get("reason") == "tool_approval"):
         await _off(_release_idem_gate, gate, tenant)
-        raise HTTPException(status_code=409, detail="该会话当前不在人工审核状态")
+        raise HTTPException(status_code=409, detail="该会话当前没有可处理的人工审核")
+
+    # Reserve before claiming so quota rejection leaves the checkpoint available.
+    reserved = await _off(_reserve_quota, tenant, ident.user, gate.key)
+    if held:
+        claimed = False
+        try:
+            claimed = await _off(run_store.claim, req.thread_id, held["snapshot"])
+        except Exception as exc:
+            logging.exception("领取审核现场失败：session=%s", req.thread_id)
+            raise HTTPException(status_code=503, detail="暂时无法领取审核现场") from exc
+        finally:
+            if not claimed:
+                await _off(_release_idem_gate, gate, tenant)
+                await _off(_QUOTA.settle, tenant, reserved, 0, subject=ident.user)
+        if not claimed:
+            raise HTTPException(status_code=409, detail="该审核现场已被处理或已更新")
 
     # 人已处理 → 出队（审核队列只用来看"还有哪些没人管"）。
     # 同时**留痕**：谁、做了什么决定、留了什么话。
@@ -4434,12 +4434,6 @@ async def review_v1(req: ReviewReq, request: Request,
             "请检查审核队列后端（PG 抖动 / 记录被清理 / 队列开关与写入路径不一致）。",
             req.thread_id, ident.user or tenant)
 
-    # ---- 配额预占必须排在**恢复运行之前** ----
-    # 反过来的话：预占失败（429）时运行已经被恢复，审批等于"执行了"——
-    # 但用户一个字的答复都没拿到，而客户端重试会撞 409（现场已被消费）。
-    # 预占在前，429 时现场仍停着，重试完全安全。
-    reserved = await _off(_reserve_quota, tenant, ident.user, gate.key)
-
     # ---- 把决定变成**一轮运行** ----
     # 三种形态，全部落在官方原语上，没有第四套机制：
     #   · 有现场 + accept ⇒ `Runner.run(agent, state)` 接着跑（state 里这个待批项
@@ -4457,9 +4451,6 @@ async def review_v1(req: ReviewReq, request: Request,
                 reason=req.feedback or "",
             ),
         )
-        # ⚠️ 现场只能用一次：官方消费掉批准结果之后就作废了。不删的话，
-        # 同一个待批项能被恢复两次 ⇒ 同一个动作执行两遍，而且不报错。
-        await _off(run_store.drop, req.thread_id)
     elif req.action == "accept":
         draft = (record or {}).get("draft") or ""
         if not draft.strip():
@@ -4678,6 +4669,7 @@ async def session_message_v1(thread_id: str, req: SessionMessageReq, request: Re
 
 @v1.post("/sessions/{thread_id}/stop")
 async def session_stop_v1(thread_id: str, request: Request,
+                          run_id: str = Query(default="", max_length=64),
                           x_tenant_id: str = Header(default=""),
                           authorization: str = Header(default="")):
     """POST /v1/sessions/{thread_id}/stop：**停掉这个会话正在跑的那一次运行**。
@@ -4718,7 +4710,7 @@ async def session_stop_v1(thread_id: str, request: Request,
     await _off(_assert_session_readable, thread_id, ident.tenant, ident.user)
 
     actor = ident.user or ident.tenant
-    run_id = await _off(_RUNS.request_stop, thread_id, actor)
+    run_id = await _off(_RUNS.request_stop, thread_id, actor, run_id=run_id)
     if not run_id:
         raise HTTPException(status_code=409,
                             detail="该会话当前没有正在运行的任务")

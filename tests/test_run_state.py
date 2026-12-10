@@ -33,6 +33,66 @@ def test_load_missing_returns_none():
     assert RunStore(dsn="").load("nope") is None
 
 
+def test_claim_consumes_only_the_expected_snapshot_once():
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = RunStore()
+    store.save("t", snapshot="new")
+    assert not store.claim("t", "old")
+    with ThreadPoolExecutor(2) as workers:
+        claimed = list(workers.map(lambda _: store.claim("t", "new"), range(2)))
+    assert sorted(claimed) == [False, True]
+    assert store.load("t") is None
+
+
+def test_concurrent_review_requests_start_only_one_resume(monkeypatch):
+    import asyncio
+    from threading import Barrier
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    import app.main as app
+
+    store = RunStore()
+    store.save("thread", snapshot="snapshot")
+    both_read = Barrier(2)
+    load = store.load
+    resumes = []
+
+    def synchronized_load(thread_id):
+        result = load(thread_id)
+        both_read.wait(timeout=3)
+        return result
+
+    monkeypatch.setattr(store, "load", synchronized_load)
+    monkeypatch.setattr(app, "run_store", store)
+    monkeypatch.setattr(app, "_authenticate", lambda *args: SimpleNamespace(user="tester", tenant=""))
+    monkeypatch.setattr(app, "_assert_review_role", lambda *_: None)
+    monkeypatch.setattr(app, "_preflight", lambda *a, **kw: None)
+    monkeypatch.setattr(app, "_idempotency_gate",
+                        lambda t, k, key, *args: SimpleNamespace(response=None, key=key, fp=key))
+    monkeypatch.setattr(app, "_release_idem_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(app, "_reserve_quota", lambda *_: 0)
+    monkeypatch.setattr(app, "_retrieval_tenant", lambda _: "")
+    monkeypatch.setattr(app, "_REVIEW_QUEUE", SimpleNamespace(
+        enabled=True, record=lambda _: None, resolve=lambda *a, **kw: True))
+    monkeypatch.setattr(app, "_sse", lambda turn, *a, **kw: resumes.append(turn.resume))
+
+    async def scenario():
+        request = app.ReviewReq(thread_id="thread", action="accept")
+        return await asyncio.gather(
+            app.review_v1(request, None, idempotency_key="a"),
+            app.review_v1(request, None, idempotency_key="b"),
+            return_exceptions=True,
+        )
+
+    results = asyncio.run(scenario())
+    assert len(resumes) == 1
+    errors = [result for result in results if isinstance(result, BaseException)]
+    assert len(errors) == 1 and isinstance(errors[0], HTTPException) and errors[0].status_code == 409
+
+
 def test_drop_makes_the_site_unusable():
     """现场只能用一次：``drop`` 之后必须取不到，否则同一个动作会被恢复两遍。"""
     store = RunStore(dsn="")

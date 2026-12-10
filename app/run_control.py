@@ -142,58 +142,37 @@ class RunControl:
                             exc_info=True)
 
     # -- 停止 -------------------------------------------------------------- #
-    def request_stop(self, thread_id: str, actor: str = "") -> str | None:
-        """给该会话**最新那次仍在跑**的运行打一个停止标记，返回 run_id。
-
-        返回 ``None`` = 没有正在运行的任务（调用方应回 409）。这个结论必须来自
-        **存储**而不是"本地有没有登记"：跨副本时本地什么都没有。
-
-        ⚠️ 重复请求**幂等**：已经请求过停止、但还没结束的那次运行，仍然返回同一个
-        ``run_id``（而不是 409/None）。否则客户端重复点一次会以为"这次没停成"，
-        于是再弹一个重试/取消的对话框 —— 而它其实早就在停了。
-        """
-        if not self.enabled:
-            return None
+    def request_stop(self, thread_id: str, actor: str = "", *, run_id: str = "") -> str | None:
+        """Mark the specified run, or the latest run for older clients."""
         tid = (thread_id or "").strip()
-        if not tid:
+        if not self.enabled or not tid:
             return None
         if not self.dsn:
             with self._lock:
-                candidates = [(rid, r) for rid, r in self._runs.items()
-                              if r["thread_id"] == tid]
-                if not candidates:
+                if not run_id:
+                    run_id = next((rid for rid in reversed(self._runs)
+                                   if self._runs[rid]["thread_id"] == tid), "")
+                row = self._runs.get(run_id)
+                if row is None or row["thread_id"] != tid:
                     return None
-                # dict 保持插入顺序 ⇒ 最后一个就是最新的那次
-                rid, row = candidates[-1]
-                # 已经请求过停止就**原样返回同一个 run_id**：重复点"停止"是幂等的，
-                # 回 409 会让客户端以为"这次没停成"，于是弹出重试/取消的选项。
                 if not row["stopped"]:
                     row["stopped"] = True
                     row["by"] = actor
-                return rid
+                return run_id
         try:
             from . import pg
 
             with pg.connect(self.dsn) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        f"UPDATE {TABLE} SET stop_requested_at = now(), "
-                        "stop_requested_by = %s WHERE run_id = ("
-                        f"  SELECT run_id FROM {TABLE} "
-                        "   WHERE thread_id = %s AND stop_requested_at IS NULL "
-                        "   ORDER BY started_at DESC LIMIT 1"
+                        f"UPDATE {TABLE} SET stop_requested_at = COALESCE(stop_requested_at, now()), "
+                        "stop_requested_by = CASE WHEN stop_requested_at IS NULL "
+                        "THEN %s ELSE stop_requested_by END WHERE run_id = ("
+                        f"  SELECT run_id FROM {TABLE} WHERE thread_id = %s "
+                        "   AND (%s = '' OR run_id = %s) "
+                        "   ORDER BY started_at DESC, run_id DESC LIMIT 1"
                         ") RETURNING run_id",
-                        (actor, tid),
-                    )
-                    row = cur.fetchone()
-                    if row:
-                        return row[0]
-                    # 没找到"还没停过的" ⇒ 可能是重复请求。只要这个 thread 还有
-                    # 登记行，就说明它仍在跑，返回那一行让接口保持幂等。
-                    cur.execute(
-                        f"SELECT run_id FROM {TABLE} WHERE thread_id = %s "
-                        "ORDER BY started_at DESC LIMIT 1",
-                        (tid,),
+                        (actor, tid, run_id, run_id),
                     )
                     row = cur.fetchone()
                     return row[0] if row else None
