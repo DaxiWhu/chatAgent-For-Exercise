@@ -1,6 +1,7 @@
 {
   "model": "main",
   "retrieval": "stub",
+  "fixture_sha256": "e7e9fa777023e2a7e423d287c53e02c61b410c7c7956171c1db94013d2ff9bd4",
   "generated_at": "2026-11-08T21:35:00",
   "summary": {
     "turns_total": 18,

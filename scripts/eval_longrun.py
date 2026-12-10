@@ -510,7 +510,7 @@ def _print_summary(summary: dict) -> None:
         print("没有有效运行（全部异常/限流）")
         return
     print(f"用例数        : {summary['cases']}")
-    print(f"完成率        : {summary['delivered_rate']:.0%}   （有可交付内容，含转交）")
+    print(f"技术收尾率    : {summary['delivered_rate']:.0%}   （有可交付内容，含转交，未做业务验收）")
     print(f"部分结果率    : {summary['partial_rate']:.0%}   （被打断但交了东西）")
     print(f"兜底率        : {summary['fallback_rate']:.0%}   （manual + failed）")
     print(f"转交率        : {summary['transfer_rate']:.0%}   （exit_reason=transfer）")

@@ -47,7 +47,10 @@ def test_cost_counts_cache_and_failed_attempts_and_marks_gaps():
     assert measured and cost == {"main": "0.0012", "judge": "0.00014"}
     attempt = {"scenario": "draft", "turns": [{"cost_by_model": cost, "usage_measured": True}]}
     rows = [{**attempt, "passed": True}, {**attempt, "passed": False}]
-    assert business.summarize(rows)["cost_per_success"] == "0.00268"
+    report = business.summarize(rows)
+    assert report["cost_per_success"] == "0.00268"
+    assert (report["successes"], report["attempts"]) == (1, 2)
+    assert (report["scenarios_all_passed"], report["scenarios"]) == (0, 1)
     assert business.cost_for(stats, "main", {"models": pricing["models"]}) == (True, None)
 
 
@@ -64,7 +67,7 @@ def test_rubric_routes_calibration_mismatch_for_independent_review():
 
 
 def test_business_judges_actual_results_and_recovers_without_repeating_writes(monkeypatch):
-    from tests._agents_testkit import ScriptedModel, call, decide
+    from tests._agents_testkit import ScriptedModel, Usage, call, decide
 
     monkeypatch.setenv("AGENT_MULTISTEP_GUARD", "0")
     monkeypatch.setenv("AGENT_TOOL_APPROVAL", "0")
@@ -82,12 +85,38 @@ def test_business_judges_actual_results_and_recovers_without_repeating_writes(mo
     }
     for name, script in scripts.items():
         with TemporaryDirectory(dir=root) as scratch:
-            model = ScriptedModel(script)
+            model = ScriptedModel(script, usage=Usage(input_tokens=5, output_tokens=2, total_tokens=7))
             row = asyncio.run(business.run_case(name, Path(scratch), model=model))
             model.assert_complete()
             assert row["passed"] == (name != "draft"), row
             if name == "recover_write":
                 assert row["writes"] == 1
+
+
+def test_correct_business_output_over_budget_or_without_usage_is_not_success(tmp_path, monkeypatch):
+    from tests._agents_testkit import ScriptedModel, Usage, decide
+
+    monkeypatch.setattr(business, "ATTEMPT_TOKEN_LIMIT", 10)
+    for usage, expected_stop in ((Usage(input_tokens=10, output_tokens=1, total_tokens=11), "token_budget"),
+                                 (Usage(), "")):
+        model = ScriptedModel([decide("OK")], usage=usage)
+        row = asyncio.run(business.run_case("chat", tmp_path, model=model))
+        assert not row["passed"]
+        assert row["budget_stop"] == expected_stop
+
+
+def test_business_attempt_stops_at_time_limit(tmp_path, monkeypatch):
+    from src.agents import runner
+
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(1)
+        raise AssertionError("evaluation should have stopped")
+
+    monkeypatch.setattr(runner, "run_agent", slow)
+    monkeypatch.setattr(business, "ATTEMPT_TIME_LIMIT", 0.03)
+    row = asyncio.run(business.run_case("chat", tmp_path))
+    assert not row["passed"]
+    assert row["budget_stop"] == "time_budget"
 
 
 def test_side_effects_and_wrong_quarter_rejected():

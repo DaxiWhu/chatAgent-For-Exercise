@@ -16,6 +16,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 
+ATTEMPT_TOKEN_LIMIT = 120_000
+ATTEMPT_TIME_LIMIT = 120
+
 SALES = "quarter,region,channel,amount\n1,North,Web,17\n1,South,Store,31\n2,North,Store,73\n2,South,Web,29\n"
 DRAFT = "维护安排：星期一 18:00，预计 20 分钟。联系值班工程师。"
 REVISED = "维护安排：星期二 19:00，预计 20 分钟。联系值班工程师。"
@@ -127,7 +130,7 @@ def cost_for(stats, model, pricing):
 
 
 async def run_case(name, root, model_id="", pricing=None, model=None):
-    from src.agents import assetquery, runner, session as session_module, workspace
+    from src.agents import assetquery, budget, runner, session as session_module, workspace
     from src.agents.context import TaskContext
     from src.agents.steps import StepLog, ToolContractError
     from scripts.eval_longrun import _MemorySession
@@ -185,6 +188,8 @@ async def run_case(name, root, model_id="", pricing=None, model=None):
         return target
 
     started = time.perf_counter()
+    tokens_used = 0
+    stop_reason = ""
     with (patch.dict(os.environ, {"AGENT_WORKSPACE_DIR": str(root), "AGENT_TOOL_STEPS": "1", "DB_URL": ""}),
           patch.object(session_module, "session_for", return_value=session),
           patch.object(StepLog, "note_calls", note),
@@ -195,8 +200,35 @@ async def run_case(name, root, model_id="", pricing=None, model=None):
             calls.clear()
             query_results.clear()
             now = time.perf_counter()
-            outcome = await runner.run_agent(runner.ENTRY_AGENT, prompt=message, context=context,
-                                             session_id=session_id, model=model)
+            remaining_time = ATTEMPT_TIME_LIMIT - (now - started)
+            remaining_tokens = ATTEMPT_TOKEN_LIMIT - tokens_used
+            if remaining_time <= 0 or remaining_tokens <= 0:
+                stop_reason = "time_budget" if remaining_time <= 0 else "token_budget"
+                break
+            os.environ["AGENT_RUN_TOKEN_BUDGET"] = str(remaining_tokens)
+            os.environ["AGENT_RUN_TIMEOUT_SECONDS"] = str(remaining_time)
+            try:
+                async with asyncio.timeout(remaining_time):
+                    outcome = await runner.run_agent(runner.ENTRY_AGENT, prompt=message, context=context,
+                                                     session_id=session_id, model=model)
+            except TimeoutError:
+                stop_reason = "time_budget"
+                tokens_used += budget.used_of(context)
+                stats = context.stats.as_dict()
+                measured, _ = cost_for(stats, model_id, pricing or {})
+                turns.append({"passed": False, "answer": "", "source_result_verified": False,
+                              "status": stop_reason, "error_type": "TimeoutError",
+                              "clarification": False, "tool_inputs": list(calls),
+                              "steps": context.steps.as_list(),
+                              "plan": [step.title for step in context.plan.steps] if context.plan else [],
+                              "usage_measured": measured, "cost_by_model": None,
+                              "stats": stats, "seconds": time.perf_counter() - now})
+                break
+            tokens_used += budget.used_of(context)
+            if outcome.exit_reason == "token_budget" or tokens_used > ATTEMPT_TOKEN_LIMIT:
+                stop_reason = "token_budget"
+            elif outcome.exit_reason == "run_timeout":
+                stop_reason = "time_budget"
             answer = outcome.answer or ""
             verdict = getattr(outcome.fallback, "outcome", None)
             delivered = outcome.passed and not outcome.review_reason and verdict in {None, "delivered"}
@@ -217,9 +249,9 @@ async def run_case(name, root, model_id="", pricing=None, model=None):
                 evidence = bool(read_positions and write_positions and read_positions[0] < write_positions[0])
             stats = context.stats.as_dict()
             measured, cost = cost_for(stats, model_id, pricing or {})
-            turns.append({"passed": bool(delivered and evidence and matches(answer, expected)),
+            turns.append({"passed": bool(not stop_reason and measured and delivered and evidence and matches(answer, expected)),
                           "answer": answer, "source_result_verified": evidence,
-                          "status": outcome.review_reason or verdict or outcome.exit_reason,
+                          "status": stop_reason or outcome.review_reason or verdict or outcome.exit_reason,
                           "error_type": str(outcome.error).partition(":")[0] if outcome.error else "",
                           "clarification": bool(getattr(context, "table_scope_question", "")
                                                 or re.search(r"[？?]\s*$", answer)),
@@ -227,16 +259,23 @@ async def run_case(name, root, model_id="", pricing=None, model=None):
                           "plan": [step.title for step in context.plan.steps] if context.plan else [],
                           "seconds": time.perf_counter() - now, "usage_measured": measured,
                           "cost_by_model": cost, "stats": stats})
+            if stop_reason:
+                break
+    elapsed = time.perf_counter() - started
+    if elapsed > ATTEMPT_TIME_LIMIT and not stop_reason:
+        stop_reason = "time_budget"
     editing = name in {"draft", "recover_write"}
     final_state = verify_files(before, snapshot(root), editing) and (writes == 1 if editing else writes == 0)
     minimum = {"table": 3, "draft": 2, "recover_query": 2, "recover_write": 3}.get(name)
-    passed = final_state and all(turn["passed"] for turn in turns) and (injected or not name.startswith("recover_"))
+    passed = (not stop_reason and len(turns) == len(CASES[name]) and final_state
+              and all(turn["passed"] for turn in turns) and (injected or not name.startswith("recover_")))
     tool_calls = sum(turn["stats"]["tool_calls"] for turn in turns)
     return {"scenario": name, "passed": passed, "final_state": final_state,
             "fault_injected": injected, "writes": writes, "user_turns": len(turns),
             "clarifications": sum(turn["clarification"] for turn in turns),
             "extra_tool_calls_on_success": max(0, tool_calls - minimum) if passed and minimum is not None else None,
-            "required_tool_calls": minimum, "seconds": time.perf_counter() - started, "turns": turns}
+            "required_tool_calls": minimum, "seconds": elapsed, "tokens_used": tokens_used,
+            "budget_stop": stop_reason, "turns": turns}
 
 
 def summarize(rows):
@@ -245,12 +284,15 @@ def summarize(rows):
     turns = [turn for row in rows for turn in row["turns"]]
     costs = [turn["cost_by_model"] for turn in turns if turn["cost_by_model"] is not None]
     total = sum((Decimal(cost) for row in costs for cost in row.values()), Decimal(0))
+    by_scenario = {}
+    for row in rows:
+        by_scenario.setdefault(row["scenario"], Counter())["pass" if row["passed"] else "fail"] += 1
     return {"successes": successful, "attempts": len(rows),
+            "scenarios_all_passed": sum(counts["fail"] == 0 for counts in by_scenario.values()),
+            "scenarios": len(by_scenario),
             "mean_user_turns": sum(row.get("user_turns", 0) for row in rows) / len(rows) if rows else None,
             "clarifications": sum(row.get("clarifications", 0) for row in rows),
-            "by_scenario": {name: dict(Counter("pass" if row["passed"] else "fail"
-                                              for row in rows if row["scenario"] == name))
-                            for name in dict.fromkeys(row["scenario"] for row in rows)},
+            "by_scenario": {name: dict(counts) for name, counts in by_scenario.items()},
             "recovered": sum(row["passed"] for row in recovery), "recovery_attempts": len(recovery),
             "faults_injected": sum(row["fault_injected"] for row in recovery),
             "usage_turns_measured": sum(turn["usage_measured"] for turn in turns),
@@ -326,6 +368,7 @@ async def main():
               "fixture_sha256": hashlib.sha256(json.dumps(
                   [SALES, DRAFT, REVISED, CASES], ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
               "repeat": args.repeat,
+              "attempt_budget": {"tokens": ATTEMPT_TOKEN_LIMIT, "seconds": ATTEMPT_TIME_LIMIT},
               "runner_config": {name: os.getenv(name) for name in (
                   "AGENT_STRUCTURED_OUTPUT", "AGENT_MULTISTEP_GUARD", "AGENT_MAX_TURNS",
                   "AGENT_RUN_TOKEN_BUDGET", "AGENT_RUN_TIMEOUT_SECONDS", "AGENT_TOOL_APPROVAL",

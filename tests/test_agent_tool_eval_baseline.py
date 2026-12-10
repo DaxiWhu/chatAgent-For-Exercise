@@ -194,20 +194,41 @@ def test_manual_mode_still_fails_on_any_miss():
     assert E._exit_code(_sum(18, 18), dead=[], degraded=False, has_baseline=False) == 0
 
 
-def test_a_subset_run_is_not_comparable_with_a_full_baseline():
-    """★ `--only` 跑 1 条得到 100%，不能对着 18 轮的基线报"改善 5.6 个百分点"。
+def test_baseline_identity_rejects_changed_expectations_cases_or_corpus():
+    original = [{"id": "table", "prompt": "Which quarter?", "expect_answer_all": ["17"]},
+                {"id": "draft", "prompt": "Read the draft"}]
+    corpus = [{"text": "fixed"}]
+    signature = E._fixture_signature(original, corpus, 8)
+    baseline = {"summary": _sum(2, 2), "fixture_sha256": signature}
+    assert E._baseline_matches(baseline, signature)
+    assert not E._baseline_matches(baseline, E._fixture_signature(original[:1], corpus, 8))
+    changed = [{**original[0], "expect_answer_all": ["73"]}, original[1]]
+    assert not E._baseline_matches(baseline, E._fixture_signature(changed, corpus, 8))
+    assert not E._baseline_matches(baseline, E._fixture_signature(original, [], 8))
+    assert not E._baseline_matches({"summary": _sum(2, 2)}, signature)
+    assert not E._baseline_matches({"fixture_sha256": signature, "summary": {}}, signature)
 
-    分母不同就是不可比。假改善比假退化更危险：看到"改善"的人不会去复核。
-    """
-    full = {"cases": [{"id": f"c{i}"} for i in range(18)]}
-    one = [{"id": "c0"}]
-    assert E._case_sets_match(full, [{"id": f"c{i}"} for i in range(18)]) is True
-    assert E._case_sets_match(full, one) is False
+
+def test_checked_in_baseline_matches_the_fixed_fixture():
+    data = json.loads(E.DEFAULT_SET.read_text(encoding="utf-8"))
+    path = E.DEFAULT_SET.with_name("agent_tool_eval_baseline.json")
+    baseline = json.loads(path.read_text(encoding="utf-8"))
+    signature = E._fixture_signature(data["cases"], data["_stub_corpus"], 8)
+    assert E._baseline_matches(baseline, signature)
 
 
-def test_a_summary_only_baseline_is_treated_as_comparable():
-    """手写的汇总基线没有 `cases`：只能假定口径一致，让用户自己负责。
-
-    这条防的是"反向过度保护"：基线永远被判不可比 ⇒ 对比功能等于不存在。
-    """
-    assert E._case_sets_match({"summary": _sum(18, 18)}, [{"id": "c0"}]) is True
+def test_incompatible_gate_stops_before_loading_the_model(tmp_path, monkeypatch):
+    cases = [{"id": "table", "prompt": "Changed"}]
+    dataset = tmp_path / "set.json"
+    dataset.write_text(json.dumps({"cases": cases}), encoding="utf-8")
+    path = tmp_path / "baseline.json"
+    signature = E._fixture_signature([{"id": "table", "prompt": "Original"}], [], 8)
+    path.write_text(json.dumps({"summary": _sum(1, 1), "fixture_sha256": signature}), encoding="utf-8")
+    def unexpected(*args):
+        raise AssertionError("should stop before loading a model")
+    monkeypatch.setattr(E, "_build_model", unexpected)
+    args = argparse.Namespace(baseline=str(path), set=str(dataset), only="",
+                              no_stub_retrieval=False, max_turns=8, json="")
+    assert asyncio.run(E.main_async(args)) == 2
+    args.only = "table"
+    assert asyncio.run(E.main_async(args)) == 2

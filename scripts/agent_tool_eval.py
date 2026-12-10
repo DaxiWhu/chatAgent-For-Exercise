@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -519,19 +520,18 @@ def _diff_against_baseline(baseline: dict, current: dict) -> list[dict]:
     return out
 
 
-def _case_sets_match(baseline: dict, reports: list[dict]) -> bool:
-    """本次跑的用例集与基线是不是同一批。
+def _fixture_signature(cases, corpus, max_turns):
+    fixture = json.dumps([cases, corpus, max_turns], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(fixture.encode("utf-8")).hexdigest()
 
-    为什么必须查（2026-11-08 实测）：`--only chat-no-tools` 跑 1 条得到 1/1=100%，
-    对着 18 轮的基线比，屏幕上打出"**改善 +5.6pt**" —— 两个分母根本不是一个东西。
-    这类假改善比假退化更危险：看到"改善"的人不会去复核。
 
-    基线没有 `cases` 字段时按"可比"处理（手写的汇总基线只能自己负责核对口径）。
-    """
-    old = baseline.get("cases")
-    if not old:
-        return True
-    return {c.get("id") for c in old} == {c.get("id") for c in reports}
+def _baseline_matches(baseline: dict, signature: str) -> bool:
+    if not isinstance(baseline, dict) or baseline.get("fixture_sha256") != signature:
+        return False
+    summary = baseline.get("summary")
+    keys = {"dead_turns", *(key for _, _, ok, total in _RATE_LAYERS for key in (ok, total))}
+    return (isinstance(summary, dict) and all(type(summary.get(key)) is int for key in keys)
+            and summary["turns_total"] > 0)
 
 
 def _print_diff(diffs: list[dict], path: str) -> None:
@@ -692,16 +692,26 @@ async def main_async(args: argparse.Namespace) -> int:
         if not cases:
             raise SystemExit(f"没有匹配的用例：{args.only}")
 
+    corpus = data.get("_stub_corpus") or []
+    signature = _fixture_signature(cases, [] if args.no_stub_retrieval else corpus, args.max_turns)
+    if args.baseline:
+        if args.only:
+            print("使用基线时请运行全量用例。子集可以单独生成诊断报告。", file=sys.stderr)
+            return 2
+        if not _baseline_matches(baseline, signature):
+            print("基线缺少有效指标，或题目、判据、语料及轮数上限与本次不同。", file=sys.stderr)
+            return 2
+        if args.json and Path(args.json).resolve() == Path(args.baseline).resolve():
+            print("报告和基线应使用不同路径。", file=sys.stderr)
+            return 2
+
     # 会话替身必须在 import runner 之后打补丁（runner 里是 from ... import）。
     import src.agents.runner as runner
 
     runner.session_for = memory_session_for
 
     model = _build_model(args.model, args.structured_output)
-    # 检索默认走**桩**（评测集里 `_stub_corpus` 那段固定语料）。关掉的话，凡是依赖
-    # 取证的用例就只剩"检索不可用"这一条降级路径 —— 通过率看着正常，实际没测到
-    # "拿到素材之后怎么做"。两种状态都必须能从输出第一屏看出来。
-    corpus = data.get("_stub_corpus") or []
+    # 固定语料随题库一起进入基线标识。
     retriever_factory = None
     if corpus and not args.no_stub_retrieval:
         retriever_factory = _stub_factory(corpus)
@@ -833,6 +843,7 @@ async def main_async(args: argparse.Namespace) -> int:
             "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             # 三层分开落盘：只有选择层全绿、而结果层掉下来，才是"工具在跑、
             # 但模型没用它的返回值"这个最难看的形态。
+            "fixture_sha256": signature,
             "summary": summary,
             "cases": reports,
         }
@@ -842,20 +853,11 @@ async def main_async(args: argparse.Namespace) -> int:
         )
         print(f"明细已写入 {args.json}")
 
-    # 基线对比放在**落盘之后**打印，但基线文件是在跑用例之前读的 —— 顺序反过来
-    # 就成了"写完再读自己写的"，每一项都会算成持平（那是自愈门禁）。
     degraded = False
     if baseline is not None:
-        if not _case_sets_match(baseline, reports):
-            print(
-                f"\n⚠️ 本次跑的用例集与基线不同（{len(reports)} 条 vs 基线 "
-                f"{len(baseline.get('cases') or [])} 条），比率分母不同 ⇒ 跳过对比。"
-                "\n   要比就放开 `--only` 跑全量；子集的数字不能与全量基线相减。"
-            )
-        else:
-            diffs = _diff_against_baseline(baseline, summary)
-            _print_diff(diffs, args.baseline)
-            degraded = any(d["degraded"] for d in diffs)
+        diffs = _diff_against_baseline(baseline, summary)
+        _print_diff(diffs, args.baseline)
+        degraded = any(d["degraded"] or (d["before"] is not None and d["skipped"]) for d in diffs)
 
     # 退出码把"空转"与"比基线退化"也算作失败：选择全对、执行全崩时，只看通过率
     # 是满分 —— 而那正是最需要有人看一眼的状态。
