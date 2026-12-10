@@ -495,7 +495,7 @@ _SUMMARY_PROMPT = (
     "下面是一段对话的**较早部分**（可能以一段已有摘要开头）。"
     "请把它压缩成一份**交接记录**：读它的是下一轮接着干的人（就是你自己），"
     "唯一标准是「拿着它能不能直接往下做，不用回头查」。\n"
-    "必须按下面九个小节写，**一节都不许省**；某节确实没有内容就写「(none)」。\n"
+    "必须按下面八个小节写，**一节都不许省**；某节确实没有内容就写「(none)」。\n"
     "一、原始请求与意图：这件事要干什么。目标变过就写清「从 X 改成 Y」，"
     "用户的措辞逐字引用。\n"
     "二、已完成事项：只写**已经确认**的结果，不写「大概做了」「应该可以」。\n"
@@ -516,28 +516,14 @@ _SUMMARY_PROMPT = (
     "六、涉及的文件与代码：路径写精确，说明改了什么。\n"
     "七、技术概念与约定：用到的框架、模式、项目里定过的规矩。\n"
     "八、当前进展：压缩这一刻正在做什么。\n"
-    "九、长期记忆：这段对话里**关于用户本人的、离开这段对话仍然成立**的东西 ——"
-    "他表达过的偏好与风格要求、他纠正过你的做法及原因、他定下的项目级事实与约束、"
-    "他的身份与工作方式。\n"
-    "  * 每条写成**一句自足的话**（离开这段对话也读得懂、照着就能做对），"
-    "前面加类别标记，形如 `[preference] 回答先给结论，正文不超过 5 条`；\n"
-    "  * 类别只能是 persona / preference / project / feedback / reference；\n"
-    "  * **只写仍然有效**的：他后来改口改掉的、明确说「不用了」的，不要写成当前状态"
-    "（要写就写成「[feedback] 曾要求 X，后改为 Y」）；\n"
-    "  * 路径、命令、报错原文、数值、日期**逐字照抄**；\n"
-    "  * ⚠️ 这一节与下面那段候选块**不是一回事**，两边都要写：这一节进摘要、"
-    "每轮都在上下文里，写的是「长期有效的结论」；候选块进记忆表、由用户级开关决定"
-    "去哪，写的是「值得单独存一条的条目」。同一件事在两边都出现是**预期**的，不是重复。\n"
-    "  * 这段对话里没有任何关于用户的长期信息就写「(none)」——**不要**为了填满而编，"
-    "也**不要**把一次性的任务内容（这次要改哪个文件、这次跑什么命令）写进来。\n"
     "**逐字保留**（不许改写成概括）：文件路径、命令、报错原文、标识符、数值、日期、"
     "会话数据编号、数据结果引用、执行记录引用（逐字保留完整编号）、"
     "函数签名、语法片段，以及用户的原话（尤其是纠正过你的那几句）。"
     "这些东西极易被「总结得通顺」抹掉，而它们改一个字就失效。\n"
     "硬性要求：**不许编造原文里没有的信息**（看不出成败就写「结果未明」）；"
     "不写建议、评价、客套话；不用「我」或「你」称呼；"
-    "九个小节直接开始，不要额外的标题或前后缀；正文总长控制在 {limit} 字以内。\n"
-    "九个小节之后**另起一段**，输出跨会话记忆候选，格式严格照下面：\n"
+    "八个小节直接开始，不要额外的标题或前后缀；正文总长控制在 {limit} 字以内。\n"
+    "八个小节之后**另起一段**，输出跨会话记忆候选，格式严格照下面：\n"
     "<memories>\n"
     "- [preference] 用户明确表达过的偏好\n"
     "- [project] 这个项目或这套代码的固定事实、约定\n"
@@ -802,7 +788,8 @@ def _note_failure(exc: BaseException, *, stage: str) -> None:
 
 def _segment_body(segment: list[Any]) -> str:
     """渲染全部待覆盖的历史，分批由调用方处理。"""
-    return "\n".join(line for item in segment if (line := _item_text(item)).strip())
+    return "\n".join(line for item in segment
+                     if not _is_memory_item(item) and (line := _item_text(item)).strip())
 
 
 def summarize_items(
@@ -934,6 +921,15 @@ async def _latest_record(store: Any, session_id: str, *, stage: str) -> dict | N
         return None
 
 
+_LEGACY_MEMORY_SECTION = re.compile(r"(?m)^[ \t#*]*九[、.．][ \t*]*长期记忆")
+
+
+def _without_legacy_memory(summary: str) -> str:
+    """旧摘要把长期记忆放在最后一节，读取时交由实时记忆块提供。"""
+    match = _LEGACY_MEMORY_SECTION.search(summary)
+    return summary[:match.start()].rstrip() if match else summary
+
+
 def _segment_with_prior(segment: list[Any], prior: dict | None) -> list[Any]:
     """把上一代摘要放在待压段的最前面 —— 滚动压缩靠这一步。
 
@@ -941,7 +937,7 @@ def _segment_with_prior(segment: list[Any], prior: dict | None) -> list[Any]:
     更早的信息（尤其"这件事一开始要干什么"）会在换代时整段丢掉，而摘要本身看起来
     完全正常。
     """
-    summary = (prior or {}).get("summary") or ""
+    summary = _without_legacy_memory((prior or {}).get("summary") or "")
     if not summary.strip():
         return segment
     return [{"role": "system", "content": summary}, *segment]
@@ -990,7 +986,8 @@ def _is_memory_item(item: Any) -> bool:
     历史末尾），所以"第几条"不能用来判它。
     """
     content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
-    return isinstance(content, str) and content.startswith(_memory_marker())
+    role = item.get("role") if isinstance(item, dict) else getattr(item, "role", None)
+    return role == "system" and isinstance(content, str) and content.startswith(_memory_marker())
 
 
 def _memory_items(history: list[Any]) -> list[Any]:
@@ -1043,7 +1040,7 @@ def project_history(history: list[Any], record: dict | None) -> list[Any]:
     # 取**整份历史里最后一条**（最新快照），不是被覆盖段里的最后一条 —— 后者可能
     # 比尾部里已有的那条更旧。
     memory = _memory_items(history)
-    return [{"role": "system", "content": _SUMMARY_PREAMBLE + summary},
+    return [{"role": "system", "content": _SUMMARY_PREAMBLE + _without_legacy_memory(summary)},
             *memory,
             *(item for item in history[covered:] if not _is_memory_item(item))]
 
@@ -1068,7 +1065,7 @@ def _session_replacement(summary: str, tail: list[Any]) -> list[Any]:
     （历史压缩 / 窗口压缩）在结构上一致 —— **连抬头也一样**，否则同一段摘要在两条
     路径下长得不一样，模型对"这是背景"的判读会随入口而变。
     """
-    return [{"role": "system", "content": _SUMMARY_PREAMBLE + summary}, *tail]
+    return [{"role": "system", "content": _SUMMARY_PREAMBLE + _without_legacy_memory(summary)}, *tail]
 
 
 # ---------------------------------------------------------------------------
@@ -1144,7 +1141,7 @@ class CompactingSession:
                 if page is None:
                     return await self._inner.get_items(*args, **kwargs)
                 tail, memories = page
-                return [{"role": "system", "content": _SUMMARY_PREAMBLE + summary},
+                return [{"role": "system", "content": _SUMMARY_PREAMBLE + _without_legacy_memory(summary)},
                         *_memory_items([*memories, *tail]),
                         *(item for item in tail if not _is_memory_item(item))]
         history = list(await self._inner.get_items() or [])
@@ -1194,6 +1191,20 @@ class CompactingSession:
         if save is None:
             return False
         return await save(self.session_id, tenant, owner, previous, body)
+
+    async def save_memory_snapshot(self, content: str, marker: str) -> bool:
+        async with self._lock:
+            latest = getattr(self._store, "latest_memory_snapshot", None)
+            if latest is not None:
+                previous = await latest(self.session_id, marker)
+            else:
+                items = _memory_items(await self._inner.get_items())
+                item = items[0] if items else None
+                previous = item.get("content") if isinstance(item, dict) else getattr(item, "content", "")
+            if content == previous:
+                return False
+            await self._inner.add_items([{"role": "system", "content": content}])
+            return True
 
     async def add_items(self, *args: Any, **kwargs: Any) -> Any:
         async with self._lock:

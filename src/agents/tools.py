@@ -1553,6 +1553,7 @@ def remember(ctx: RunContextWrapper[TaskContext], content: str, kind: str = "pro
     if result.get("action") == "refreshed":
         return "这条已经记过，已更新使用记录（不会重复保存）。"
     replaced = result.get("superseded") or []
+    context.memory_snapshot = ""
     tail = f"，同时作废了 {len(replaced)} 条旧记忆" if replaced else ""
     return f"已记住（编号 {result.get('id')}{tail}）。这条从下一轮起每轮都会带上。{note}"
 
@@ -1582,6 +1583,7 @@ def forget(ctx: RunContextWrapper[TaskContext], memory_id: str = "",
     n = memory.forget_memory(owner_key=owner, memory_id=memory_id, content=content)
     if not n:
         return "没找到匹配的记忆（可能编号不对，或它已经失效了）。"
+    context.memory_snapshot = ""
     return f"已作废 {n} 条。"
 
 

@@ -176,6 +176,17 @@ class PgCompactionStore:
             ), {"tid": thread_id, "limit": limit, "start": start})
             return [json.loads(raw) for raw in rows.scalars()]
 
+    async def latest_memory_snapshot(self, thread_id: str, marker: str) -> str:
+        from sqlalchemy import text
+
+        async with self._engine.connect() as conn:
+            return await conn.scalar(text(
+                "SELECT message_data::jsonb->>'content' FROM agent_messages"
+                " WHERE session_id = :tid AND message_data::jsonb->>'role' = 'system'"
+                " AND starts_with(message_data::jsonb->>'content', :marker)"
+                " ORDER BY created_at DESC, id DESC LIMIT 1"
+            ), {"tid": thread_id, "marker": marker}) or ""
+
     async def read_context(self, thread_id: str, budget: int, marker: str) -> list[dict]:
         """Stream a recent suffix, then fetch the anchors outside it by role."""
         async with self._engine.connect() as conn:
@@ -214,7 +225,8 @@ class PgCompactionStore:
                 base + " AND message_data::jsonb->>'role' = 'user' ORDER BY created_at DESC, id DESC LIMIT 1",
             ]
             if marker:
-                clauses.append(base + " AND starts_with(message_data::jsonb->>'content', :marker)"
+                clauses.append(base + " AND message_data::jsonb->>'role' = 'system'"
+                               " AND starts_with(message_data::jsonb->>'content', :marker)"
                                " ORDER BY created_at DESC, id DESC LIMIT 1")
             anchors = await conn.execute(text(" UNION ".join(f"({sql})" for sql in clauses)), params)
             for key, created, raw in anchors:
@@ -314,7 +326,8 @@ class PgCompactionStore:
                 tail = await self._context_rows(conn, thread_id, budget, memory_marker, boundary)
             memories = []
             if memory_marker and not any(
-                isinstance(item.get("content"), str) and item["content"].startswith(memory_marker)
+                item.get("role") == "system" and isinstance(item.get("content"), str)
+                and item["content"].startswith(memory_marker)
                 for item in tail
             ):
                 if self._covered_memory is not None and self._covered_memory[0] == key:
@@ -327,6 +340,7 @@ class PgCompactionStore:
                 latest = (await conn.execute(text(
                     "SELECT message_data FROM agent_messages WHERE session_id = :tid"
                     " AND (created_at, id) <= (:ts, :id)"
+                    " AND message_data::jsonb->>'role' = 'system'"
                     " AND (replace(message_data, '\"content\": ', '\"content\":') LIKE :ascii ESCAPE '!'"
                     " OR replace(message_data, '\"content\": ', '\"content\":') LIKE :raw ESCAPE '!')"
                     " ORDER BY created_at DESC, id DESC LIMIT 1"

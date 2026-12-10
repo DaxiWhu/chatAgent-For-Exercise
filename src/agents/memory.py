@@ -134,43 +134,13 @@ def in_history() -> bool:
     return raw not in _FALSE
 
 
-#: 会话里那条记忆块的标记（与 ``MARKER`` 同值）。写入时用它做"是不是已经有一条"的
-#: 判据，读取时用它做"这段是不是记忆块"的判据 —— 两处必须同一个字面量。
-_SNAPSHOT_TAG = MARKER
-
-
 def _fingerprint(text: str) -> str:
-    """记忆块内容的指纹。用来判"这一轮要不要再写一条"。
-
-    用 sha1 而不是直接比字符串：记忆块可能几千字，比字符串本身不贵，但把它整段
-    塞进 ``TaskContext`` 是为了**下一轮**比对 —— 那会让上下文多背一份几千字的副本，
-    而它每隔几毫秒就被复制一次。指纹只有 40 字节。
-    """
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
-
-
-def _last_snapshot(context: Any) -> str:
-    """本会话上一次写进去的记忆块指纹（没有则空串）。"""
-    return str(getattr(context, "memory_snapshot", "") or "")
 
 
 async def prepare_turn(context: Any, *, session: Any = None,
                        query: str = "") -> int:
-    """**每轮运行开始时调一次**：查库 → 渲染 → 写进会话（已写过同内容则跳过）。
-
-    返回写了几条（0 = 没内容 / 内容没变 / 写失败 / 功能关着）。
-
-    为什么是 async：查库与写会话都是 IO。调用方（``runner.run_agent``）本来就在
-    协程里，但**查库是同步驱动**，所以下面用 ``asyncio.to_thread`` 包住 ——
-    与 ``inject_memories`` 同一个理由（同步驱动跑在协程里会停住整个事件循环）。
-
-    三个 `return 0` 都不是错误，分别是：功能关着、无法归属、没有记忆。调用方不需要
-    区分它们（写进去 0 条与"没这条路径"对后续流程等价）。
-
-    ⚠️ **内容没变就不写**：判据是本轮渲染结果与 ``context.memory_snapshot``
-    （上一轮写进去那一条的指纹）。不做这件事的后果是历史按轮膨胀：20 轮 × 1400 字
-    = 28000 字，而且每一轮那一条都会进前缀 ⇒ 每轮多付它，比不注入还贵。
-    """
+    """选择本轮背景，复用同一会话中内容相同的最新快照。"""
     if not enabled() or not in_history():
         return 0
     owner = str(getattr(context, "owner_key", "") or "")
@@ -178,29 +148,29 @@ async def prepare_turn(context: Any, *, session: Any = None,
         return 0
     rows = await asyncio.to_thread(active_memories, owner, limit=MAX_INJECT_ITEMS * 5)
     picked = await _select(owner, rows, query)
-    if not picked:
-        return 0
     text = memory_store.render(picked)
-    if not text:
-        return 0
     digest = _fingerprint(text)
-    if digest == _last_snapshot(context):
-        # 与上一轮写进去的完全相同 ⇒ 不再写一条。它已经在历史里，跟着历史走。
-        observability.counter("agent_memory_snapshot_total", result="reused")
+    if not text:
+        context.memory_snapshot = digest
         return 0
     try:
-        await session.add_items([{"role": "system", "content": text}])
-    except Exception as e:  # noqa: BLE001  会话写失败不该让本轮失败
+        save = getattr(session, "save_memory_snapshot", None)
+        if save is not None:
+            written = await save(text, MARKER)
+        else:
+            written = digest != getattr(context, "memory_snapshot", "")
+            if written:
+                await session.add_items([{"role": "system", "content": text}])
+    except Exception as e:  # noqa: BLE001
+        context.memory_snapshot = ""
         observability.counter("agent_memory_errors_total", stage="snapshot",
                               kind=type(e).__name__)
-        logging.warning("记忆块写入会话失败（本轮退回注入口，功能不受影响）：%s", e)
+        logging.warning("记忆块写入会话失败（本轮退回注入口）：%s", e)
         return 0
-    # 指纹在**写成功之后**才更新：写失败却记下指纹，下一轮会以为"已经写过了"，
-    # 于是这块记忆整个会话都不再出现 —— 而日志里只有一行 warning。
-    try:
-        context.memory_snapshot = digest
-    except Exception:  # noqa: BLE001  TaskContext 是 dataclass，正常可写
-        pass
+    context.memory_snapshot = digest
+    if not written:
+        observability.counter("agent_memory_snapshot_total", result="reused")
+        return 0
     # touch 跟着写入走：一轮只记一次（旧路径在 ``inject_memories`` 里按"本次运行
     # 新出现的条目"去重，这里天然只有一次）。
     try:
@@ -362,6 +332,21 @@ async def inject_memories(model_data: Any, *, context: Any = None) -> Any:
         input=[*items[:at], {"role": "system", "content": text}, *items[at:]],
         instructions=getattr(model_data, "instructions", "") or "",
     )
+
+
+def visible_snapshots(items: list[Any], context: Any) -> list[Any]:
+    """只把本轮确认的那一份快照留在它原来的位置。"""
+    digest = getattr(context, "memory_snapshot", "") if enabled() and in_history() else ""
+    visible = []
+    kept = False
+    for item in reversed(items):
+        if (isinstance(item, dict) and item.get("role") == "system"
+                and (body := _text_of(item)).startswith(MARKER)):
+            if kept or not digest or _fingerprint(body) != digest:
+                continue
+            kept = True
+        visible.append(item)
+    return visible[::-1]
 
 
 def _already_injected(items: list[Any]) -> bool:

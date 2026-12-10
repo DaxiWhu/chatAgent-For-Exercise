@@ -337,6 +337,52 @@ def _mem_block(text="以后都用中文回答"):
     return {"role": "system", "content": f"{MARKER}（跨会话保留）。\n- [preference] {text}"}
 
 
+def test_fresh_runs_reuse_the_snapshot_and_drop_it_after_forget(monkeypatch):
+    from src.agents import memory
+    from src.agents.context import TaskContext
+    from src.agents.memory_store import InMemoryMemoryStore
+    from src.agents.runner import model_input_filter
+    from agents.run_config import ModelInputData
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("AGENT_MEMORY", "1")
+    monkeypatch.setenv("AGENT_MEMORY_IN_HISTORY", "1")
+    store = InMemoryMemoryStore()
+    monkeypatch.setattr(memory, "_store", lambda: store)
+    original = "请起草周报"
+    preference = "例行周报采用表格"
+    ident = store.remember("alice", preference)["id"]
+    raw = FakeSession([{"role": "user", "content": original}])
+
+    async def check():
+        session = C.CompactingSession(raw)
+        assert await memory.prepare_turn(TaskContext(owner_key="alice"), session=session) == 1
+        current = TaskContext(owner_key="alice")
+        reopened = C.CompactingSession(raw)
+        assert await memory.prepare_turn(current, session=reopened) == 0
+        assert len(raw.items) == 2
+        snapshot = raw.items[-1]
+        assert memory.visible_snapshots([snapshot, snapshot, raw.items[0]], current) == [
+            snapshot, raw.items[0],
+        ]
+        await session._store.record(
+            session.session_id, covered_items=2, summary=f"已确定目标\n九、长期记忆：{preference}",
+        )
+        assert memory.forget_memory(owner_key="alice", memory_id=ident) == 1
+        current = TaskContext(owner_key="alice")
+        assert await memory.prepare_turn(current, session=session) == 0
+        projected = await session.get_items()
+        result = await model_input_filter(SimpleNamespace(
+            context=current,
+            model_data=ModelInputData(input=[*projected, raw.items[0]], instructions=""),
+        ))
+        assert "已确定目标" in str(result.input)
+        assert preference not in str(result.input)
+        assert await session.read_raw() == raw.items
+
+    asyncio.run(check())
+
+
 def test_projection_keeps_the_memory_block_outside_the_covered_range(on, store,
                                                                    short_summary):
     """记忆块落在**被覆盖的那一段**里时，仍然要出现在投影结果里。
@@ -504,6 +550,13 @@ def test_postgres_reads_the_projected_tail_and_pages_the_original(monkeypatch):
                     )
                     assert "query_asset" in reply and "23 笔" in reply
                     assert await wrapped.load_chat_data("t", "bob", step_ref) is None
+                    from src.agents.memory import MARKER
+
+                    snapshot = f"{MARKER}（跨会话保留）。\n- [preference] 按季度汇总"
+                    assert await wrapped.save_memory_snapshot(snapshot, MARKER)
+                    assert not await C.CompactingSession(inner, PgCompactionStore(engine)).save_memory_snapshot(
+                        snapshot, MARKER
+                    )
                     await wrapped.clear_session()
                     assert await store.latest_active("current") is None
                     assert await wrapped.read_raw_page(1, 8) == (1, [])

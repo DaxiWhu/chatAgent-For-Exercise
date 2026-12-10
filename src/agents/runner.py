@@ -344,6 +344,7 @@ async def model_input_filter(data: Any) -> Any:
     deadline.check(context)
     budget.check(context)
     if isinstance(context, TaskContext):
+        data.model_data.input[:] = memory.visible_snapshots(data.model_data.input, context)
         data.model_data.input[:] = [
             item for item in data.model_data.input if not taskswitch.is_hint(item)
         ]

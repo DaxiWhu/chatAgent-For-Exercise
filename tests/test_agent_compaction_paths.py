@@ -318,7 +318,7 @@ def test_project_history_rules(monkeypatch):
     assert projected[1:] == history[2:]
 
     monkeypatch.setattr(C, "_memory_marker", lambda: "MEM")
-    with_memory = [history[0], {"role": "user", "content": "MEM 记忆条目"}, *history[1:]]
+    with_memory = [history[0], {"role": "system", "content": "MEM 记忆条目"}, *history[1:]]
     hoisted = C.project_history(with_memory, {"summary": "s", "covered_items": 3})
     assert hoisted[1] == with_memory[1]
     assert hoisted[2:] == with_memory[3:]
@@ -505,7 +505,7 @@ def test_compact_for_window(monkeypatch):
     monkeypatch.setattr(C, "_MIN_WINDOW_GAIN", 10)
     monkeypatch.setattr(C, "_summarize_async", fake_summarize)
     monkeypatch.setattr(C, "_memory_marker", lambda: "MEM")
-    items[5] = {"role": "assistant", "content": "MEM 记忆条目"}
+    items[5] = {"role": "system", "content": "MEM 记忆条目"}
 
     replacement = _run(C.compact_for_window(items))
     assert replacement is not None
