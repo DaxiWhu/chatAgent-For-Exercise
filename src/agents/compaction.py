@@ -1192,6 +1192,12 @@ class CompactingSession:
             return False
         return await save(self.session_id, tenant, owner, previous, body)
 
+    async def save_task_scope(self, tenant, owner, reference, previous, body):
+        save = getattr(self._store, "save_task_scope", None)
+        if save is None:
+            return False
+        return await save(self.session_id, tenant, owner, reference, previous, body)
+
     async def save_memory_snapshot(self, content: str, marker: str) -> bool:
         async with self._lock:
             latest = getattr(self._store, "latest_memory_snapshot", None)

@@ -53,6 +53,7 @@ EXPECTED_ROUTES = {
     # 两个都是写操作，因此**不豁免**鉴权；也都要过会话归属校验。
     "POST /v1/sessions/{thread_id}/messages",
     "POST /v1/sessions/{thread_id}/stop",
+    "POST /v1/sessions/{thread_id}/runs/{run_id}/feedback",
     "POST /v1/chat/resume",
     # 用户鉴权（第二档，2026-10-01）。
     # ⚠️ login / refresh 是**未认证可达**的（见 _UNAUTHENTICATED_ROUTES）：

@@ -60,7 +60,7 @@ from . import (
 )
 from .context import TaskContext
 from .steps import ToolContractError, check_plan_attempt, plan_step_key, steps_enabled, tool_error_handler
-from .delivery_check import required_quarter, scoped_total, source_path
+from .delivery_check import grouped_result, requested_sources, required_quarter, scoped_total, source_path
 from .toolpool import result_max_chars, run_tool_step
 
 __all__ = [
@@ -262,6 +262,10 @@ def _isolated(tool: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
                     else:
                         return output
                     context.queried_sources.update(source_path(path) for path in paths)
+                    if (context.required_table_group
+                            and context.required_table_sources.intersection(source_path(path) for path in paths)
+                            and grouped_result(context.required_table_group, op, fields, str(result))):
+                        context.verified_table_group = True
                     if required_quarter(context, paths) is not None:
                         total = scoped_total(context.goal, result, op)
                         if total is not None:
@@ -936,6 +940,8 @@ def query_asset(
             cached = _QUERY_CACHE.get(key)
         if cached is not None:
             observability.counter("agent_asset_query_cache_hits_total")
+            if isinstance(ctx.context, TaskContext) and scoped_total(ctx.context.goal, cached, chosen) is not None:
+                ctx.context.table_source_versions[source_path(rel)] = list(key[1:4])
             return cached
 
     started = time.monotonic()
@@ -982,6 +988,8 @@ def query_asset(
         f"（{source_label} {len(text)} 字符没有进上下文，本次只返回 {len(out)} 字符。）"
     )
     if key is not None:
+        if isinstance(ctx.context, TaskContext) and scoped_total(ctx.context.goal, result, chosen) is not None:
+            ctx.context.table_source_versions[source_path(rel)] = list(key[1:4])
         with _QUERY_CACHE_LOCK:
             if key not in _QUERY_CACHE and len(_QUERY_CACHE) >= _QUERY_CACHE_MAX:
                 _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)))
@@ -1166,7 +1174,7 @@ def _ok_actions_this_run(context: TaskContext) -> int:
         1
         for step in getattr(getattr(context, "steps", None), "steps", ()) or ()
         if getattr(step, "status", "") == "ok"
-        and getattr(step, "tool", "") not in plan.PLAN_TOOLS
+        and getattr(step, "tool", "") not in (*plan.PLAN_TOOLS, "discover_task_tools")
     )
 
 
@@ -1213,6 +1221,12 @@ def update_plan(
         # 其余随便改（理由见 plan.revise 的 docstring）。计划不是开头写死的一句话，
         # 它要从头到尾都对得上实际做法。
         fresh = plan.build(steps) if existing is None else plan.revise(existing, steps)
+        if existing is None and requested_sources(context.goal):
+            first = fresh.steps[0].title
+            if ("知识库" in first or "网页搜索" in first) and not re.search(
+                r"知识库|网页|政策|法规|外部", context.goal,
+            ):
+                raise plan.PlanRejected("已指定统计源表，请先读取表结构或查询原表。", "wrong_source")
     except plan.PlanRejected as rejected:
         observability.counter("agent_plan_rejected_total", reason=rejected.reason)
         raise
@@ -1315,8 +1329,10 @@ def finish_step(
             evidence = [
                 action.seq for action in context.steps.steps
                 if action.status == "ok" and action.settled
+                and action.seq > target.evidence_after
+                and action.call_id not in context.reflection.revoked
                 and action.plan_key == plan_step_key(target)
-                and action.tool not in (*plan.PLAN_TOOLS, "deliver", "get_current_time")
+                and action.tool not in (*plan.PLAN_TOOLS, "deliver", "get_current_time", "discover_task_tools")
             ]
             if not evidence:
                 raise plan.PlanRejected(

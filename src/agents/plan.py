@@ -111,6 +111,8 @@ class Step:
     status: str = "pending"
     result: str = ""
     evidence_actions: list[int] = field(default_factory=list)
+    evidence_after: int = 0
+    invalidated: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -120,6 +122,8 @@ class Step:
             "status": self.status,
             "result": self.result,
             **({"evidence_actions": list(self.evidence_actions)} if self.evidence_actions else {}),
+            **({"evidence_after": self.evidence_after, "invalidated": list(self.invalidated)}
+               if self.invalidated else {}),
         }
 
     def line(self) -> str:
@@ -169,6 +173,17 @@ class Plan:
             "counts": self.counts(),
             "closed": self.closed(),
         }
+
+    def invalidate(self, actions: set[int], *, after: int, reason: str) -> None:
+        for step in self.steps:
+            stale = step.status == "done" and actions.intersection(step.evidence_actions)
+            if stale:
+                step.invalidated.append({
+                    "reason": reason, "result": step.result, "actions": list(step.evidence_actions),
+                })
+                step.status, step.result, step.evidence_after = "pending", "", after
+                step.evidence_actions.clear()
+                self.revision += 1
 
 
 class PlanRejected(ToolContractError):
@@ -281,7 +296,7 @@ def revise(existing: Plan, raw_steps: list[PlanStepInput] | list[dict]) -> Plan:
     * 已收尾步骤在新列表里的相对顺序变了 → ``reordered``。
     """
     fresh = build(raw_steps)
-    settled = [s for s in existing.steps if s.status in ("done", "blocked")]
+    settled = [s for s in existing.steps if s.status in ("done", "blocked") or s.invalidated]
     if not settled:
         # 一步都还没收尾：整份换掉是无害的，历史里没有任何东西可抹。
         # 版本号仍然要递增 —— 它是给前端看的"计划变过几次"，不是"改过几次判据"。
@@ -300,6 +315,11 @@ def revise(existing: Plan, raw_steps: list[PlanStepInput] | list[dict]) -> Plan:
                 "duplicate_title",
             )
         by_title[key] = step
+    for old in existing.steps:
+        new = by_title.get(_key(old.title))
+        if new is not None and old.invalidated:
+            new.invalidated = list(old.invalidated)
+            new.evidence_after = old.evidence_after
     order: dict[int, int] = {id(step): index for index, step in enumerate(fresh.steps)}
     carried: list[Step] = []
     for old in settled:
@@ -307,7 +327,7 @@ def revise(existing: Plan, raw_steps: list[PlanStepInput] | list[dict]) -> Plan:
         if new is None:
             raise PlanRejected(
                 f"新计划里没有第 {old.id} 步「{old.title}」—— 这一步已经"
-                f"{'完成' if old.status == 'done' else '标成 blocked'}了"
+                f"{'完成' if old.status == 'done' else '留下过执行记录'}"
                 f"（{old.result[:40]!r}）。已经发生过的步骤不能从计划里删掉："
                 "删掉它等于把「做过什么 / 卡在哪」一起抹掉。请把它按原样留在新计划里，"
                 "只改还没做的部分；确实要改它的措辞，那就当作新的一步加在后面。",
@@ -369,6 +389,13 @@ def mark(
         )
 
     text = _clean(result)
+    if step.status == "done":
+        if state == "done" and text == step.result:
+            return step
+        raise PlanRejected(
+            f"第 {step.id} 步已有已验收证据。只有证据被撤回或用户改变口径时才能重新打开。",
+            "settled_transition",
+        )
     if state == "done":
         text = _require_concrete(
             text,
@@ -456,6 +483,9 @@ def restore(payload: Any) -> Plan | None:
             result=_clean(item.get("result", "")),
             evidence_actions=[seq for seq in (item.get("evidence_actions") or [])
                               if isinstance(seq, int) and seq > 0],
+            evidence_after=item.get("evidence_after", 0)
+            if isinstance(item.get("evidence_after"), int) else 0,
+            invalidated=[event for event in item.get("invalidated") or [] if isinstance(event, dict)],
         ))
     if not steps:
         return None

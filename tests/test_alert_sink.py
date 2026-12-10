@@ -448,6 +448,33 @@ def test_health_live_is_200(live_sink):
     assert code == 200 and body["status"] == "ok"
 
 
+def test_watchdog_health_tracks_only_successful_delivery(monkeypatch):
+    delivered = ([], ["webhook unavailable"], [])
+    d = SINK.Dispatcher({"oncall": "wecom"}, {"wecom": "http://example.invalid/hook"})
+    monkeypatch.setattr(d, "deliver", lambda *_: delivered)
+    server = SINK.ThreadingHTTPServer(("127.0.0.1", 0), SINK.make_handler(d, "s3cr3t"))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+
+    def request(method, path, body=None):
+        conn.request(method, path, body, headers={"X-Alert-Sink-Secret": "s3cr3t"})
+        response = conn.getresponse()
+        response.read()
+        return response.status
+
+    try:
+        watchdog = json.dumps({"alerts": [{"status": "firing", "labels": {"alertname": "Watchdog"}}]})
+        assert request("POST", "/alerts/oncall", watchdog) == 200
+        assert request("GET", "/health/watchdog") == 503
+        delivered = (["wecom"], [], [])
+        assert request("POST", "/alerts/oncall", watchdog) == 200
+        assert request("GET", "/health/watchdog") == 200
+    finally:
+        conn.close()
+        server.shutdown()
+        server.server_close()
+
+
 def test_post_requires_secret_when_configured(live_sink):
     """配了 shared secret 就必须校验 —— 否则内网任何服务都能往里塞告警。"""
     code, _ = _request(f"{live_sink}/alerts/oncall", "POST", _payload())

@@ -89,22 +89,26 @@ def _stuck(steps) -> tuple[str, int]:
 
 
 def compose(*, goal: str, exit_reason: str, stuck_tool: str = "", stuck_times: int = 0,
-            max_repeat: int = 0, tool_calls: int = 0) -> str:
+            max_repeat: int = 0, tool_calls: int = 0, problem: str = "", detailed: bool = True) -> str:
     """把"哪件事 + 怎么停的 + 卡在哪"写成一句自足的话（确定性，可测）。
 
     "自足"是硬要求：记忆会在**很久以后**、**另一个话题**下被注入，那时上下文里没有
     这一轮的痕迹。所以句子必须自带目标，不能写"刚才那个任务"。
     """
     ending = _ENDING.get(exit_reason, "没能正常收敛")
+    if exit_reason == "guard_stop" and problem:
+        ending = {"loop": "因重复动作而停止", "stuck": "因连续无进展而停止",
+                  "off_track": "因执行偏离任务目标而停止"}.get(problem, "因继续执行风险而停止")
     goal = _clip(goal, _MAX_GOAL_CHARS)
     if stuck_tool and stuck_times:
-        detail = f"主要卡在 `{stuck_tool}`（失败 {stuck_times} 次）"
+        detail = f"主要卡在 `{stuck_tool}`" + (f"（失败 {stuck_times} 次）" if detailed else "")
         advice = f"下次先确认 `{stuck_tool}` 的参数与前置条件，再决定要不要用它"
     elif max_repeat >= _REPEAT_NOISE:
-        detail = f"同一个动作重复了 {max_repeat} 次"
+        detail = f"同一个动作重复了 {max_repeat} 次" if detailed else "多次重复同一个动作"
         advice = "下次换个做法，而不是把同一个动作再试一遍"
     else:
-        detail = f"整轮调用了 {tool_calls} 次工具仍没收口" if tool_calls else "没有留下任何动作痕迹"
+        detail = (f"整轮调用了 {tool_calls} 次工具仍没收口" if detailed else "调用工具后仍未收口"
+                  ) if tool_calls else "没有留下任何动作痕迹"
         advice = "下次先把目标拆成有验收标准的几步再动手"
     text = f"上次做「{goal}」时，{ending}：{detail}。{advice}。"
     return _clip(text, _MAX_CHARS)
@@ -128,6 +132,11 @@ def note(context, *, exit_reason: str) -> str:
         observability.counter("agent_retro_skipped_total", reason="no_goal")
         return ""
     steps = getattr(context, "steps", None)
+    failed = [step for step in getattr(steps, "steps", ()) if getattr(step, "status", "") == "failed"]
+    if (exit_reason in ("guard_stop", "max_turns") and failed
+            and all(getattr(step, "reason", "") == "bad_args" for step in failed)):
+        observability.counter("agent_retro_skipped_total", reason="parameter_errors")
+        return ""
     stuck_tool, stuck_times = _stuck(steps)
     try:
         max_repeat = int(getattr(steps, "max_repeat", lambda: 0)() or 0)
@@ -140,6 +149,8 @@ def note(context, *, exit_reason: str) -> str:
         stuck_times=stuck_times,
         max_repeat=max_repeat,
         tool_calls=int(getattr(getattr(context, "stats", None), "tool_calls", 0) or 0),
+        problem=str(getattr(getattr(context, "reflection", None), "last_problem", "") or ""),
+        detailed=False,
     )
     try:
         result = memory.remember_memory(

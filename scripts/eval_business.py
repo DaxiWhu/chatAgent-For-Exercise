@@ -285,14 +285,21 @@ def summarize(rows):
     costs = [turn["cost_by_model"] for turn in turns if turn["cost_by_model"] is not None]
     total = sum((Decimal(cost) for row in costs for cost in row.values()), Decimal(0))
     by_scenario = {}
+    successful_steps = {}
     for row in rows:
         by_scenario.setdefault(row["scenario"], Counter())["pass" if row["passed"] else "fail"] += 1
+        if row["passed"] and row["turns"]:
+            successful_steps.setdefault(row["scenario"], []).append(
+                sum(turn.get("stats", {}).get("tool_calls", 0) for turn in row["turns"])
+            )
     return {"successes": successful, "attempts": len(rows),
             "scenarios_all_passed": sum(counts["fail"] == 0 for counts in by_scenario.values()),
             "scenarios": len(by_scenario),
             "mean_user_turns": sum(row.get("user_turns", 0) for row in rows) / len(rows) if rows else None,
             "clarifications": sum(row.get("clarifications", 0) for row in rows),
             "by_scenario": {name: dict(counts) for name, counts in by_scenario.items()},
+            "tool_calls_p95": {name: sorted(counts)[(95 * len(counts) + 99) // 100 - 1]
+                               for name, counts in successful_steps.items() if counts},
             "recovered": sum(row["passed"] for row in recovery), "recovery_attempts": len(recovery),
             "faults_injected": sum(row["fault_injected"] for row in recovery),
             "usage_turns_measured": sum(turn["usage_measured"] for turn in turns),
@@ -301,14 +308,50 @@ def summarize(rows):
             "cost_per_success": str(total / successful) if successful and len(costs) == len(turns) else None}
 
 
-def write_probe_metrics(path: Path, summary: dict, completed_at: float) -> None:
+async def local_data_probe(repeat):
+    """Compare two equivalent read-only paths on identical, bounded synthetic input."""
+    from app.quota import estimate_tokens
+    from src.agents import assetquery
+
+    fixtures = [
+        "shop,amount\n" + "".join(f"shop-{i % 8},{offset + i}\n" for i in range(3000))
+        for offset in (1, 11)
+    ]
+    sql = "SELECT shop, sum(amount) AS total FROM data GROUP BY shop ORDER BY shop"
+
+    def query(text):
+        return assetquery.run(text, op="sql", sql=sql, format_hint="csv")
+
+    rows = []
+    for attempt in range(repeat):
+        timings, outputs = {}, {}
+        # Alternate the order so a warm interpreter does not always favour the parallel run.
+        for mode in (("serial", "parallel") if attempt % 2 == 0 else ("parallel", "serial")):
+            assetquery._sql_snapshot.cache_clear()
+            started = time.perf_counter()
+            if mode == "serial":
+                outputs[mode] = [await asyncio.to_thread(query, body) for body in fixtures]
+            else:
+                outputs[mode] = await asyncio.gather(*(asyncio.to_thread(query, body) for body in fixtures))
+            timings[mode] = time.perf_counter() - started
+        rows.append({"same_results": outputs["serial"] == outputs["parallel"],
+                     "seconds": timings, "queries": {"serial": 2, "parallel": 2},
+                     "raw_tokens_estimate": sum(estimate_tokens(body) for body in fixtures),
+                     "result_tokens_estimate": sum(estimate_tokens(result) for result in outputs["serial"])})
+    return {"scenario": "two_independent_table_reads", "rows_per_source": 3000, "attempts": rows}
+
+
+def write_probe_metrics(path: Path, summary: dict, completed_at: float, fixture: str = "") -> None:
     lines = ["# TYPE chatagent_probe_passed gauge", "# TYPE chatagent_probe_attempted gauge",
-             "# TYPE chatagent_probe_end_timestamp_seconds gauge"]
+             "# TYPE chatagent_probe_end_timestamp_seconds gauge", "# TYPE chatagent_probe_tool_calls_p95 gauge"]
     for name, result in summary["by_scenario"].items():
-        labels = '{scenario="' + name + '"}'
+        labels = '{scenario="' + name + '"' + (',fixture="' + fixture + '"' if fixture else "") + '}'
         lines.extend((f"chatagent_probe_passed{labels} {result.get('pass', 0)}",
                       f"chatagent_probe_attempted{labels} {sum(result.values())}",
                       f"chatagent_probe_end_timestamp_seconds{labels} {int(completed_at)}"))
+        calls = summary.get("tool_calls_p95", {}).get(name)
+        if calls is not None:
+            lines.append(f"chatagent_probe_tool_calls_p95{labels} {calls}")
     # node-exporter only reads *.prom. Publish each complete batch atomically.
     with NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False) as file:
         temp = Path(file.name)
@@ -327,13 +370,20 @@ async def main():
     parser.add_argument("--pricing", type=Path)
     parser.add_argument("--plan-probe", action="store_true", help="额外用固定工具反馈独立检查计划")
     parser.add_argument("--prepare-http", type=Path, help="向新目录写入 HTTP 查表数据和固定压测场景")
+    parser.add_argument("--local-data-probe", action="store_true", help="用合成数据对照串行、并行与数据量")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prometheus-output", type=Path, help="原子更新业务探测的 .prom 文件")
     parser.add_argument("--yes-spend", action="store_true")
     args = parser.parse_args()
-    if args.prometheus_output and (args.prepare_http or args.prometheus_output.suffix != ".prom"
+    if args.prometheus_output and (args.prepare_http or args.local_data_probe or args.prometheus_output.suffix != ".prom"
                                    or args.prometheus_output.resolve() == args.output.resolve()):
         parser.error("业务探测指标需要单独的 .prom 输出文件")
+    if args.local_data_probe:
+        if args.repeat < 1 or args.prepare_http:
+            parser.error("本地数据对照需要正数重复次数，且单独运行")
+        report = await local_data_probe(args.repeat)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return 0 if all(row["same_results"] for row in report["attempts"]) else 1
     if args.prepare_http:
         args.prepare_http.mkdir(parents=True, exist_ok=False)
         (args.prepare_http / "sales.csv").write_text(SALES, encoding="utf-8")
@@ -392,7 +442,7 @@ async def main():
         report["planner"] = {"steps": steps, "issues": issues, "passed": not issues}
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.prometheus_output:
-        write_probe_metrics(args.prometheus_output, report["summary"], time.time())
+        write_probe_metrics(args.prometheus_output, report["summary"], time.time(), report["fixture_sha256"][:12])
     print(json.dumps(report["summary"], ensure_ascii=False))
     return int(not all(row["passed"] for row in rows) or bool(report.get("planner", {}).get("issues")))
 

@@ -11,6 +11,42 @@ from src.agents.context import TaskContext
 from src.agents.steps import ToolContractError, check_plan_attempt, plan_step_key
 
 
+def test_finished_step_reopens_only_when_its_evidence_is_invalidated():
+    task = plan.build([
+        {"title": "查询订单表并合计", "expect": "得出 1 个汇总数字"},
+        {"title": "保存统计结果文件", "expect": "落盘 report.txt"},
+    ])
+    step = plan.mark(task, "1", "done", "订单合计 42", ok_actions=1)
+    step.evidence_actions = [3]
+    with pytest.raises(plan.PlanRejected, match="已验收证据"):
+        plan.mark(task, "1", "doing")
+    task.invalidate({2}, after=8, reason="无关动作失效")
+    assert step.status == "done"
+    task.invalidate({3}, after=8, reason="用户修改季度")
+    assert step.status == "pending"
+    assert step.evidence_after == 8
+    restored = plan.restore(task.as_dict())
+    assert restored.get("1").invalidated[0]["actions"] == [3]
+
+
+def test_query_without_plan_stops_repeating_the_same_result(monkeypatch):
+    monkeypatch.setenv("AGENT_TOOL_STEPS", "1")
+    monkeypatch.setenv("AGENT_TOOL_FAIL_LIMIT", "3")
+    context = TaskContext()
+    for i in range(3):
+        cid = f"old{i}"
+        context.steps.note_calls([("query_asset", '{"path":"orders.csv"}', cid)])
+        context.steps.begin("query_asset")
+        check_plan_attempt(context, "query_asset", cid)
+        context.steps.finish("query_asset", "合计 42")
+    context.steps.note_calls([("query_asset", '{"path":"orders.csv"}', "repeat")])
+    context.steps.begin("query_asset")
+    with pytest.raises(ToolContractError, match="没有取得新证据"):
+        check_plan_attempt(context, "query_asset", "repeat")
+    context.steps.note_calls([("query_asset", '{"path":"customers.csv"}', "new")])
+    context.steps.begin("query_asset")
+    check_plan_attempt(context, "query_asset", "new")
+
 def _planned():
     context = TaskContext()
     context.plan = plan.Plan([

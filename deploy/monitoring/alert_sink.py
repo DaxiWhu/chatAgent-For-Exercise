@@ -80,6 +80,7 @@ import hmac
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -348,6 +349,7 @@ class Dispatcher:
 
 def make_handler(dispatcher: Dispatcher, secret: str):
     """构造 HTTP handler。secret 非空时校验 `X-Alert-Sink-Secret`。"""
+    last_watchdog_delivery = None
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "chatagent-alert-sink"
@@ -449,6 +451,12 @@ def make_handler(dispatcher: Dispatcher, secret: str):
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
             if path in ("/health/live", "/health"):
                 return self._send(200, {"status": "ok"})
+            if path == "/health/watchdog":
+                seen = last_watchdog_delivery
+                age = time.monotonic() - seen if seen is not None else None
+                healthy = age is not None and age < 30 * 3600
+                return self._send(200 if healthy else 503,
+                                  {"status": "fresh" if healthy else "missing_or_stale", "age_seconds": age})
             if path == "/":
                 # 只回显"配没配"，**绝不回显 URL 本身**（含 key）——
                 # 这个端点在生产是内网可达的，回显等于泄凭据。
@@ -461,6 +469,7 @@ def make_handler(dispatcher: Dispatcher, secret: str):
             return self._send(404, {"error": "not found"})
 
         def do_POST(self):  # noqa: N802
+            nonlocal last_watchdog_delivery
             self._begin()
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
             seg = [p for p in path.split("/") if p]
@@ -499,6 +508,14 @@ def make_handler(dispatcher: Dispatcher, secret: str):
             receiver = receiver or str(payload.get("receiver") or "default")
 
             sent, skipped, failed = dispatcher.deliver(receiver, payload)
+            alerts = payload.get("alerts")
+            if (sent and not skipped and not failed and not dispatcher.dry_run
+                    and isinstance(alerts, list)
+                    and any(isinstance(alert, dict) and alert.get("status") == "firing"
+                            and isinstance(alert.get("labels"), dict)
+                            and alert["labels"].get("alertname") == "Watchdog"
+                            for alert in alerts)):
+                last_watchdog_delivery = time.monotonic()
             for s in sent:
                 logging.info("已送达 %s", s)
             for s in skipped:

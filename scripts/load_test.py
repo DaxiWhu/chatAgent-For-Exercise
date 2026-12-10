@@ -149,6 +149,8 @@ async def _hit_chat(client, base, headers, thread_id, disconnect_after=None, tur
                     data.append(value.removeprefix(" "))
                 elif line == "":
                     body = "\n".join(data)
+                    if terminal is not None and event:
+                        return result("invalid_event")
                     if event == "token" and body:
                         chunks += 1
                         parts.append(body)
@@ -263,6 +265,8 @@ async def run(args) -> int:
                             if row.status not in {"delivered", "verified"}:
                                 break
                         status = turns[-1].status
+                        if status == "verified" and any(row.status != "verified" for row in turns):
+                            status = "delivered"
                         ok = status in {"delivered", "verified", "disconnected"}
                         limited = status == "http_429"
                         disc = status == "disconnected"

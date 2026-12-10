@@ -271,6 +271,7 @@ def _context_payload(ctx: Any) -> dict:
     return {
         "run_id": getattr(ctx, "run_id", "") or "",
         "applied_steering": dict(getattr(ctx, "applied_steering", {}) or {}),
+        "mcp_contracts": dict(getattr(ctx, "mcp_contracts", {}) or {}),
         "tenant": getattr(ctx, "tenant", "") or "",
         "docs_dir": getattr(ctx, "docs_dir", "") or "",
         "asset_dir": str(getattr(ctx, "asset_dir", "") or ""),
@@ -289,6 +290,8 @@ def _context_payload(ctx: Any) -> dict:
         "queried_sources": sorted(getattr(ctx, "queried_sources", ()) or ()),
         "required_table_sources": sorted(getattr(ctx, "required_table_sources", ()) or ()),
         "required_table_quarter": getattr(ctx, "required_table_quarter", None),
+        "required_table_group": getattr(ctx, "required_table_group", ""),
+        "verified_table_group": bool(getattr(ctx, "verified_table_group", False)),
         "written_text_assets": sorted(str(path) for path in getattr(ctx, "written_text_assets", ()) or ()),
         "scoped_totals": sorted(getattr(ctx, "scoped_totals", ()) or ()),
         "table_scope_note": getattr(ctx, "table_scope_note", "") or "",

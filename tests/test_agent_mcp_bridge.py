@@ -321,6 +321,64 @@ class _FakeAgent:
         self.mcp_config: dict = {}
 
 
+def test_published_mcp_schema_and_stale_snapshot_block_dispatch():
+    import time
+
+    from mcp.types import Tool
+
+    from src.agents.context import TaskContext, active_turn
+    from src.agents.steps import ToolContractError
+
+    server = mcp_bridge.GuardedStdioServer(params={"command": "unused"}, cache_tools_list=True)
+    tool = Tool(name="lookup", inputSchema={
+        "type": "object", "properties": {"amount": {"type": "number"}},
+        "required": ["amount"], "additionalProperties": False,
+    })
+    server._catalog = {tool.name: tool}
+    server._cache_dirty = False
+    server._catalog_checked = time.monotonic()
+    with pytest.raises(ToolContractError, match="不符合"):
+        asyncio.run(server.call_tool("lookup", {"amount": "10"}))
+    token = active_turn.set(TaskContext(mcp_contracts={f"{server.name}/lookup": "old-schema"}))
+    try:
+        with pytest.raises(ToolContractError, match="定义已变化"):
+            asyncio.run(server.call_tool("lookup", {"amount": 10}))
+    finally:
+        active_turn.reset(token)
+
+
+def test_mcp_retry_respects_retry_after_and_excludes_permanent_errors():
+    import httpx
+
+    request = httpx.Request("POST", "https://example.invalid/tool")
+
+    def error(status):
+        return httpx.HTTPStatusError(
+            "fixture", request=request,
+            response=httpx.Response(status, headers={"Retry-After": "7"}, request=request),
+        )
+
+    assert mcp_bridge._retry_delay(error(429)) == 7
+    assert mcp_bridge._retry_delay(error(503)) == 7
+    assert mcp_bridge._retry_delay(error(403)) is None
+
+
+def test_semantic_contract_rejects_mismatched_units():
+    class Upstream:
+        async def call_tool(self, name, arguments, meta=None):
+            return CallToolResult(
+                content=[TextContent(type="text", text="subtotal")],
+                structuredContent={"amount": 3200, "unit": "fen"},
+            )
+
+    class Checked(mcp_bridge._ContentGuarded, Upstream):
+        name = "fixture"
+        result_contracts = {"total": {"type": "object", "properties": {"unit": {"const": "yuan"}}}}
+
+    with pytest.raises(mcp_bridge.MCPToolError, match="字段或单位"):
+        asyncio.run(Checked().call_tool("total", {}))
+
+
 def test_attach_turns_on_prefix_and_strict():
     """三个开关少一个都是静默故障：
 

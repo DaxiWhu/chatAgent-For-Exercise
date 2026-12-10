@@ -1811,6 +1811,10 @@ class ResumeReq(BaseModel):
         return _thread_id(v)
 
 
+class RunFeedbackReq(BaseModel):
+    event: Literal["shown", "accepted", "regenerated"]
+
+
 class LoginReq(BaseModel):
     """登录请求体：本地用户名密码。
 
@@ -2851,6 +2855,7 @@ async def _stream_run(turn, req_kind: str, tenant: str = "",
         context.stop_requested = lambda: (
             stop.is_set() or closing.is_set() or bool(disconnect and disconnect.closed)
         )
+        context.request_remaining = deadline.remaining
 
     async def stopped_event():
         try:
@@ -4822,6 +4827,24 @@ async def session_stop_v1(thread_id: str, request: Request,
     metrics.inc("run_stop_requested_total")
     logging.warning("收到停止请求：session=%s run=%s by=%s", thread_id, run_id, actor)
     return {"thread_id": thread_id, "stopped": True, "run_id": run_id}
+
+
+@v1.post("/sessions/{thread_id}/runs/{run_id}/feedback")
+async def run_feedback_v1(thread_id: str, run_id: str, req: RunFeedbackReq, request: Request,
+                          x_tenant_id: str = Header(default=""),
+                          authorization: str = Header(default="")):
+    """Record a displayed result or an explicit user action once per run."""
+    ident = await _off(_authenticate, x_tenant_id, authorization)
+    await _off(_rate_limit, request, thread_id, ident.user, True)
+    await _off(_assert_session_readable, thread_id, ident.tenant, ident.user)
+    if len(run_id) > config.MAX_THREAD_ID_CHARS:
+        raise HTTPException(status_code=422, detail="运行编号过长")
+    events = await _off(_RUNS.record_feedback, run_id, thread_id, req.event)
+    if events is None:
+        raise HTTPException(status_code=409, detail="该运行没有可登记反馈的交付")
+    for event in events:
+        metrics.inc("agent_user_feedback_total", event=event)
+    return {"recorded": req.event in events}
 
 
 async def _purge_thread(thread_id: str) -> dict:

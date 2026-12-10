@@ -226,7 +226,7 @@ def select(
     return [t for t in everything if _name_of(t) in keep or _name_of(t) in chosen_names]
 
 
-def narrow(agent: Any, goal: str) -> Any:
+def narrow(agent: Any, goal: str, *, expandable: bool = False) -> Any:
     """返回"这次运行该用的 agent"：模式为 ``off`` 或没裁掉任何东西时**原对象**。
 
     ⚠️ 返回的是 ``copy.copy(agent)`` 的**副本**，不是原地改：``frontline_agent`` 是模块级
@@ -247,4 +247,25 @@ def narrow(agent: Any, goal: str) -> Any:
     except Exception as e:  # noqa: BLE001  （SDK 若把 Agent 改成 frozen，退化成不裁）
         logging.warning("工具裁剪无法应用（Agent 不可写，已忽略）：%s", e)
         return agent
+    if expandable:
+        from agents import function_tool
+
+        remaining = [tool for tool in tools if tool not in chosen]
+
+        @function_tool
+        async def discover_task_tools(query: str) -> str:
+            """遇到当前工具无法完成的明确步骤时，按能力描述补充最多两个已授权工具。"""
+            if discover_task_tools not in clone.tools:
+                return "本轮已经补充过可用工具。"
+            ranked = sorted(((score(query, tool), tool) for tool in remaining),
+                            key=lambda item: item[0], reverse=True)
+            extra = [tool for relevance, tool in ranked[:2] if relevance > 0]
+            if not extra:
+                return "没有新增匹配工具。请基于已提供的工具继续，或说明当前限制。"
+            clone.tools.remove(discover_task_tools)
+            clone.tools.extend(extra)
+            observability.counter("agent_tool_select_total", result="expanded")
+            return "下一次模型调用可使用：" + "、".join(_name_of(tool) for tool in extra)
+
+        clone.tools.append(discover_task_tools)
     return clone

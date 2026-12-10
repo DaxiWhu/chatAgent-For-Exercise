@@ -158,6 +158,7 @@ pytest tests/ -q
 | POST | `/v1/chat/resume` | 提交会话编号和运行编号，从最近的安全断点继续。加上排队序号可领取队首任务。仍在等审批时调用审核入口。 |
 | GET | `/v1/sessions/{thread_id}` | 查询会话。提供查询参数 `run_id` 时，返回指定执行的终态、已发送正文、补充进度与待核对操作。 |
 | POST | `/v1/sessions/{thread_id}/messages` | 提交中途补充或排队任务。提供 `run_id` 时只影响指定执行。支持 `Idempotency-Key`，相同请求重试复用原序号。 |
+| POST | `/v1/sessions/{thread_id}/runs/{run_id}/feedback` | 记录已经展示的结果、主动接受或重新生成。同一条运行的每种动作只计一次。 |
 | POST | `/v1/sessions/{thread_id}/stop` | 请求停止运行。通过查询参数 `run_id` 指定 SSE 响应头 `X-Agent-Run-Id` 对应的运行。省略时选择最新在途运行。接口成功表示已受理，收到 `stopped` 才表示本轮已停止。事件同时给出是否有安全断点。指定运行已结束或找不到时返回 409。 |
 | POST | `/v1/review` | 人工审核 resume。body：`{thread_id, action: "accept"\|"revise", feedback}`。非审核态返回 409 |
 | GET | `/v1/reviews` | 待人工审核队列（分页列举，含草稿摘要与评分） |

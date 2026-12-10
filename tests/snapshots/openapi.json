@@ -200,6 +200,24 @@
         "title": "ReviewReq",
         "type": "object"
       },
+      "RunFeedbackReq": {
+        "properties": {
+          "event": {
+            "enum": [
+              "shown",
+              "accepted",
+              "regenerated"
+            ],
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event"
+        ],
+        "title": "RunFeedbackReq",
+        "type": "object"
+      },
       "SessionMessageReq": {
         "description": "向指定运行追加补充或登记后续任务。登记时不启动新运行。",
         "properties": {
@@ -2250,6 +2268,86 @@
           }
         },
         "summary": "Session Message V1",
+        "tags": [
+          "v1"
+        ]
+      }
+    },
+    "/v1/sessions/{thread_id}/runs/{run_id}/feedback": {
+      "post": {
+        "description": "Record a displayed result or an explicit user action once per run.",
+        "operationId": "run_feedback_v1_v1_sessions__thread_id__runs__run_id__feedback_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "title": "Thread Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-tenant-id",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Tenant-Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Authorization",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunFeedbackReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run Feedback V1",
         "tags": [
           "v1"
         ]

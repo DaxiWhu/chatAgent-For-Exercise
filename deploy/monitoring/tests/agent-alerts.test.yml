@@ -2,6 +2,56 @@ rule_files:
   - ../alerts.yml
 evaluation_interval: 1m
 tests:
+  - name: gradual quality regression and step inflation on the same fixture
+    interval: 1m
+    input_series:
+      - series: 'chatagent_probe_passed{scenario="table",fixture="stable"}'
+        values: '3x1200 2x65'
+      - series: 'chatagent_probe_attempted{scenario="table",fixture="stable"}'
+        values: '3x1266'
+      - series: 'chatagent_probe_end_timestamp_seconds{scenario="table",fixture="stable"}'
+        values: '0+60x1266'
+      - series: 'chatagent_probe_passed{scenario="draft",fixture="stable"}'
+        values: '3x1266'
+      - series: 'chatagent_probe_tool_calls_p95{scenario="draft",fixture="stable"}'
+        values: '2x1200 5x65'
+      - series: 'chatagent_probe_end_timestamp_seconds{scenario="draft",fixture="stable"}'
+        values: '0+60x1266'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="AgentSyntheticQualityRegression",alertstate="firing"}'
+        eval_time: 1230m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentSyntheticQualityRegression",alertstate="firing",category="agent",severity="warning",kind="quality",scenario="table",fixture="stable"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentSyntheticStepInflation",alertstate="firing"}'
+        eval_time: 1230m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentSyntheticStepInflation",alertstate="firing",category="agent",severity="warning",kind="quality",scenario="draft",fixture="stable"}'
+            value: 1
+  - name: user feedback is release scoped and stale tool contracts alert
+    interval: 1m
+    input_series:
+      - series: 'agent_user_feedback_total{release="stable",event="shown"}'
+        values: '0+50x65'
+      - series: 'agent_user_feedback_total{release="stable",event="regenerated"}'
+        values: '0+1x65'
+      - series: 'agent_user_feedback_total{release="canary",event="shown"}'
+        values: '0+2x65'
+      - series: 'agent_user_feedback_total{release="canary",event="regenerated"}'
+        values: '0+1x65'
+      - series: 'agent_mcp_contract_changed_total{release="canary",server="catalog",tool="lookup"}'
+        values: '0+1x65'
+    promql_expr_test:
+      - expr: 'ALERTS{alertname="AgentUserRegenerationHigh",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentUserRegenerationHigh",alertstate="firing",category="agent",severity="warning",kind="quality",release="canary"}'
+            value: 1
+      - expr: 'ALERTS{alertname="AgentExternalToolContractChanged",alertstate="firing"}'
+        eval_time: 45m
+        exp_samples:
+          - labels: 'ALERTS{alertname="AgentExternalToolContractChanged",alertstate="firing",category="agent",severity="warning",kind="quality",release="canary",server="catalog",tool="lookup"}'
+            value: 1
   - name: separate releases, require samples and match labels before calculating ratios
     interval: 1m
     input_series:

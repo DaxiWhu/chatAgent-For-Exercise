@@ -140,6 +140,7 @@ from .history_budget import ContextWindowExceeded, trim_model_input
 #    真调用点在 `run_agent` 里，形式是 `session_for(...)`（本模块的惰性包装）。
 #    两种 patch 都能生效：打本模块、或打源模块 `session`。
 from . import session as session_module
+from . import draft_scope
 from .context import TaskContext
 from .frontline import frontline_agent
 from .guards import (
@@ -359,6 +360,7 @@ async def model_input_filter(data: Any) -> Any:
                 continue
             text = item["message"]
             quarter = delivery_check.quarter_from(text)
+            grouping = table_scope.grouping(text)
             sources = delivery_check.requested_sources(text)
             if not sources and text.startswith(("改用", "换成")):
                 sources = delivery_check.mentioned_sources(text)
@@ -370,12 +372,23 @@ async def model_input_filter(data: Any) -> Any:
                     context.required_table_sources = delivery_check.requested_sources(context.goal)
                 if quarter:
                     context.required_table_quarter = quarter
+                if grouping is not None:
+                    context.required_table_group = grouping
                 context.queried_sources.clear()
                 context.scoped_totals.clear()
+                context.verified_table_group = False
+                if context.plan is not None:
+                    tracked = context.steps.steps
+                    context.plan.invalidate(
+                        {action.seq for action in tracked if action.tool in ("query_asset", "query_tables")},
+                        after=max((action.seq for action in tracked), default=0),
+                        reason="用户调整查表条件，原查询结果失效",
+                    )
                 context.table_scope_note = (
                     "用户已调整查表条件。旧结果不能用于交付，按最后一条补充重新查表。"
                     f"源表：{', '.join(sorted(context.required_table_sources))}。"
                     + (f"季度：{context.required_table_quarter}。" if context.required_table_quarter else "")
+                    + (f"分组：{context.required_table_group}。" if context.required_table_group else "")
                 )
             context.applied_steering[source] = item["seq"]
     if isinstance(context, TaskContext):
@@ -406,6 +419,13 @@ async def model_input_filter(data: Any) -> Any:
         trimmed, context=getattr(trimmed, "context", None) or context)
     injected = await reflection.inject_reflections(
         with_memory, context=getattr(with_memory, "context", None) or context)
+    if isinstance(context, TaskContext) and context.plan and context.reflection.revoked:
+        tracked = context.steps.steps
+        context.plan.invalidate(
+            {action.seq for action in tracked if action.call_id in context.reflection.revoked},
+            after=max((action.seq for action in tracked), default=0),
+            reason="执行反思撤回了原工具结果",
+        )
     if isinstance(context, TaskContext):
         injected.input.extend(
             {"role": "system", "content": note} for note in context.turn_context_notes
@@ -914,6 +934,9 @@ async def run_agent(
     context.data_result_tokens = 0
     context.queried_sources.clear()
     context.required_table_quarter = None
+    context.required_table_group = ""
+    context.verified_table_group = False
+    context.table_source_versions.clear()
     context.written_text_assets.clear()
     context.scoped_totals.clear()
     context.required_table_sources.clear()
@@ -951,12 +974,15 @@ async def run_agent(
         context.queried_sources.update(carried.get("queried_sources") or ())
         context.required_table_sources.update(carried.get("required_table_sources") or ())
         context.required_table_quarter = carried.get("required_table_quarter")
+        context.required_table_group = str(carried.get("required_table_group") or "")
+        context.verified_table_group = bool(carried.get("verified_table_group"))
         context.written_text_assets.update(Path(path) for path in carried.get("written_text_assets", ()))
         context.scoped_totals.update(carried.get("scoped_totals", ()))
         context.table_scope_note = str(carried.get("table_scope_note") or "")
         context.citations[:] = carried.get("citations", [])
         context.citations_text = carried.get("citations_text", "")
         context.assets[:] = carried.get("assets", [])
+        context.mcp_contracts.update(carried.get("mcp_contracts", {}))
         context.steps.restore(carried.get("steps") or [])
         if context.checkpoint is not None:
             for receipt in context.write_receipts.values():
@@ -968,6 +994,22 @@ async def run_agent(
                         context.assets.append(str(artifact))
     else:
         session = session_for(session_id)
+        draft_question = ""
+        if append_prompt and not context.human_feedback:
+            try:
+                formatted = await table_scope.reformat(session, context, prompt)
+                if formatted:
+                    await asyncio.wait_for(session.add_items([
+                        {"role": "user", "content": prompt}, {"role": "assistant", "content": formatted},
+                    ]), timeout=session_module._op_timeout())
+                    return TaskOutcome(answer=formatted, attempts=1, final_agent=agent.name,
+                                       passed=True, exit_reason="unreviewed")
+            except Exception:
+                logging.debug("查表格式复用暂不可用，继续正常运行", exc_info=True)
+            try:
+                draft_question = await draft_scope.prepare(session, context, prompt)
+            except Exception:
+                logging.debug("改稿版本暂不可用，使用原始对话", exc_info=True)
         if (append_prompt or session is None) and not context.human_feedback:
             prompt = await chat_data.externalize(
                 prompt, session=session, tenant=context.tenant, owner=context.owner_key,
@@ -996,8 +1038,8 @@ async def run_agent(
         # 只能读上下文 —— 现读的话拿到的是"已经跑了几步之后"的上下文，与判据同源
         # 就没意义了（它必须与"这一步为什么被做"对齐，不是与被判的那一刻对齐）。
         context.goal = _goal_of(prompt, context)
-        if context.table_scope_question:
-            question = context.table_scope_question
+        if context.table_scope_question or draft_question:
+            question = context.table_scope_question or draft_question
             if session is not None:
                 try:
                     await asyncio.wait_for(
@@ -1015,7 +1057,7 @@ async def run_agent(
         #   行为与改造前逐字节相同（见 ``toolselect`` 模块 docstring）。
         #   ⚠️ 恢复（``resume``）那条分支不裁：输入是"被打断的运行现场"，现场里已经
         #   带着当时那一批工具调用的记录，换一批工具会让 SDK 认不出已有的调用。
-        agent = toolselect.narrow(agent, context.goal)
+        agent = toolselect.narrow(agent, context.goal, expandable=True)
         # ★ 长期记忆：**一轮只处理一次**（2026-11-04）。
         # 在这里写进会话，而不是每次模型调用现插一条（见 ``memory`` 模块 docstring）。
         # 放在 ``Runner.run`` 之前是必须的：写进去的那条要作为**输入的一部分**被读到，
@@ -1294,6 +1336,16 @@ async def run_agent(
                 )
             except Exception:
                 logging.warning("续跑交付的会话记录写入失败", exc_info=True)
+    if deliverable and (verdict is None or verdict.outcome == "delivered") and context.scoped_totals:
+        try:
+            await table_scope.remember_result(session, context)
+        except Exception:
+            logging.debug("查表结果复用记录未保存", exc_info=True)
+    if deliverable and (verdict is None or verdict.outcome == "delivered") and context.written_text_assets:
+        try:
+            await draft_scope.remember(session or session_for(session_id), context)
+        except Exception:
+            logging.debug("改稿版本未保存", exc_info=True)
 
     # 引用校验：**只算，不拦**。接口层按 `citation_check` 决定要不要下发引用，
     # 拦截逻辑不在算的这一层（在这里改写文案会让"模型到底产出了什么"不可复现）。

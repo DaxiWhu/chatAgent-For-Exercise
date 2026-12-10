@@ -146,7 +146,7 @@ _MAX_DETAIL = 200
 #: 让"认真登记进度"的行为触发"你在打转"的劝退，方向正好反了。
 #: 也与 ``plan.PLAN_TOOLS`` 同源；这里不 import plan（steps 是更底层的一层，
 #: 反向依赖会成环），所以宁可两处各写一次，改一处时要同时改另一处。
-_BOOKKEEPING_TOOLS = frozenset({"update_plan", "finish_step"})
+_BOOKKEEPING_TOOLS = frozenset({"update_plan", "finish_step", "discover_task_tools"})
 _PROGRESS_TOOLS = frozenset({"kb_search", "query_asset", "query_tables", "query_chat_data"})
 
 
@@ -170,13 +170,48 @@ def check_plan_attempt(context: Any, tool: str, call_id: str = "") -> None:
         return
     step = active_plan_step(context)
     log = getattr(context, "steps", None)
-    if step is None or log is None or not steps_enabled():
+    if log is None or not steps_enabled():
+        return
+    if step is None:
+        current = next((entry for entry in reversed(log.steps)
+                        if entry.call_id == call_id and call_id), None)
+        limit = fail_limit()
+        if limit <= 0:
+            return
+        recent = [
+            attempt for attempt in log.steps if attempt.settled and attempt.tool == tool
+            and (not current or attempt.seq < current.seq)
+            and (not current or not current.progress_scope or
+                 current.progress_scope == attempt.progress_scope)
+            and (attempt.reason != "bad_args" or
+                 (current and current.fingerprint == attempt.fingerprint))
+        ]
+        failures = 0
+        result_streak = 0
+        last_result = ""
+        for attempt in reversed(recent):
+            if attempt.status == "ok":
+                break
+            failures += attempt.reason != "plan_attempt"
+        for attempt in reversed(recent):
+            if attempt.status != "ok" or not attempt.result_key:
+                break
+            if last_result and last_result != attempt.result_key:
+                break
+            last_result = attempt.result_key
+            result_streak += 1
+        if failures >= limit or result_streak >= limit:
+            raise PlanAttemptRejected(
+                f"工具 {tool} 在当前范围连续 {max(failures, result_streak)} 次没有取得新证据。请换用有依据的路径，"
+                "或说明当前范围无法完成。"
+            )
         return
     key = plan_step_key(step)
     failures = no_progress = earlier_running = 0
     seen: set[str] = set()
     for attempt in log.steps:
-        if attempt.plan_key != key or attempt.tool in _BOOKKEEPING_TOOLS:
+        if (attempt.plan_key != key or attempt.tool in _BOOKKEEPING_TOOLS
+                or attempt.seq <= getattr(step, "evidence_after", 0)):
             continue
         if call_id and attempt.call_id == call_id:
             break
@@ -193,7 +228,7 @@ def check_plan_attempt(context: Any, tool: str, call_id: str = "") -> None:
             f"第 {step.id} 步「{step.title}」已达到尝试上限。请将本步标记为 blocked 并说明原因，"
             "再继续可以独立完成的步骤。"
         )
-    if failures + earlier_running >= 3:
+    if call_id and failures + earlier_running >= 3:
         raise PlanAttemptRejected("请等待本批已启动的动作返回结果，再决定是否继续该步骤。")
 
 _CYCLE_PERIODS = (2, 3)
@@ -449,6 +484,8 @@ def tool_error_handler(tool_name: str):
         log = _log_of(ctx) if steps_enabled() else None
         if log is not None:
             log.fail(tool_name, error)
+        if isinstance(error, PlanAttemptRejected):
+            return _detail_of(error)
         # 失败次数到线 ⇒ 改成"别再用它"（判据是**工具名**，理由见 ``_GIVE_UP_MESSAGE``）。
         # ⚠️ 只在**刚好到线**那一次记指标：之后每一次调用都 >= 线，按 >= 记会让这条
         # 曲线等于"坏工具被调了几次"，而它要回答的是"多少个工具被劝退了"。
@@ -817,7 +854,7 @@ class StepLog:
         step.status = status
         step.reason = reason
         step.detail = _clip(detail)
-        if step.plan_key is not None and status == "ok" and isinstance(detail, str):
+        if (step.plan_key is not None or step.tool in _PROGRESS_TOOLS) and status == "ok" and isinstance(detail, str):
             # Strip the per-call receipt while comparing the complete returned payload.
             body = re.sub(r"^\[数据结果 [0-9a-f]+\]\n", "", detail)
             if step.tool == "kb_search":

@@ -67,11 +67,38 @@ def scoped_total(goal: str, output: str, op: str) -> str | None:
     return str(Decimal(match[1].replace(",", ""))) if match else None
 
 
+def grouped_result(group: str, op: str, fields: dict, result: str) -> bool:
+    names = {
+        "门店": {"门店", "店铺", "shop", "store"},
+        "地区": {"地区", "区域", "region"},
+        "城市": {"城市", "city"},
+        "渠道": {"渠道", "channel"},
+    }.get(group, {group.casefold()})
+    if op == "group":
+        return str(fields.get("by", "")).strip().casefold() in names
+    if op != "sql":
+        return False
+    lines = result.splitlines()
+    header = next((line for line in lines if "|" in line), "")
+    columns = [part.strip().casefold() for part in header.strip("|").split("|")]
+    if not names.intersection(columns):
+        return False
+    sql = re.sub(r"/\*.*?\*/|--[^\n]*", "", str(fields.get("sql", "")), flags=re.S)
+    match = re.search(r"\bgroup\s+by\s+(.*?)(?=\b(?:having|order|limit)\b|$)", sql, re.I | re.S)
+    if not match:
+        return False
+    identifiers = set(re.findall(r"[\w]+", match[1].casefold()))
+    return bool(names & identifiers or (columns[0] in names and match[1].strip() == "1"))
+
+
 def issue(context: Any, *, check_plan: bool, answer: str = "") -> tuple[str, str] | None:
     sources = getattr(context, "required_table_sources", set()) or requested_sources(context.goal)
     missing = sources - context.queried_sources
     if missing:
         return "missing_source", "缺少指定源表的完整查询结果。请先查询：" + "、".join(sorted(missing))
+    group = getattr(context, "required_table_group", "")
+    if group and not getattr(context, "verified_table_group", False):
+        return "missing_group", f"缺少按「{group}」分组的查询证据。请重新查表并带回分组列。"
     requested_assets = requested_text_assets(context.goal)
     if requested_assets:
         missing_assets = requested_assets - {

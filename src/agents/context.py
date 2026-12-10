@@ -265,8 +265,10 @@ class TaskContext:
     save_checkpoint: Callable | None = None
     record_write: Callable | None = None
     stop_requested: Callable | None = None
+    request_remaining: Callable | None = None
     applied_steering: dict[str, int] = field(default_factory=dict)
     write_receipts: dict[str, dict] = field(default_factory=dict)
+    mcp_contracts: dict[str, str] = field(default_factory=dict)
 
     chat_data: dict[str, str] = field(default_factory=dict)
     chat_references: dict[str, str] = field(default_factory=dict)
@@ -276,6 +278,9 @@ class TaskContext:
     seen_data_payloads: set[str] = field(default_factory=set)
     queried_sources: set[str] = field(default_factory=set)
     required_table_quarter: int | None = None
+    required_table_group: str = ""
+    verified_table_group: bool = False
+    table_source_versions: dict[str, list[int]] = field(default_factory=dict)
     written_text_assets: set[Path] = field(default_factory=set)
     scoped_totals: set[str] = field(default_factory=set)
     required_table_sources: set[str] = field(default_factory=set)

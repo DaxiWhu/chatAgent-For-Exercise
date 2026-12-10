@@ -244,7 +244,7 @@ def decide(context: Any, *, exit_reason: str, answer: str) -> FallbackVerdict:
             return _v(FAILED, "run_timeout", SYSTEM)
         if exit_reason == "context_window":
             return _v(FAILED, "context_window", SYSTEM)
-        if exit_reason in ("missing_source", "missing_artifact", "result_mismatch", "incomplete_plan"):
+        if exit_reason in ("missing_source", "missing_group", "missing_artifact", "result_mismatch", "incomplete_plan"):
             return _v(FAILED, exit_reason, BUSINESS)
         return _v(FAILED, "no_output", SYSTEM)
 

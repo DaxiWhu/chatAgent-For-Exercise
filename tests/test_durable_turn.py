@@ -131,6 +131,10 @@ def test_http_distinguishes_received_queued_and_stopped(monkeypatch):
     assert result.status_code == 200, result.text
     assert "完成" in result.text
     assert client.get(url, params={"run_id": result.headers["X-Agent-Run-Id"]}).json()["status"] == "completed"
+    received = f"{url}/runs/{result.headers['X-Agent-Run-Id']}/feedback"
+    assert client.post(received, json={"event": "regenerated"}).json() == {"recorded": True}
+    assert client.post(received, json={"event": "regenerated"}).json() == {"recorded": False}
+    assert client.post(received, json={"event": "shown"}).json() == {"recorded": False}
 
 
 def test_approval_after_steering_rechecks_the_pending_action(monkeypatch):

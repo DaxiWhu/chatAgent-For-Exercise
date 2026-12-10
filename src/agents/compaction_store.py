@@ -274,6 +274,9 @@ class PgCompactionStore:
             ), {"tid": thread_id, "tenant": tenant, "owner": owner, "id": reference})).scalar()
 
     async def save_table_scope(self, thread_id, tenant, owner, previous, body):
+        return await self.save_task_scope(thread_id, tenant, owner, "active-table-scope", previous, body)
+
+    async def save_task_scope(self, thread_id, tenant, owner, reference, previous, body):
         from sqlalchemy import text
 
         async with self._engine.begin() as conn:
@@ -282,10 +285,11 @@ class PgCompactionStore:
             ), {"tid": thread_id})
             result = await conn.execute(text(
                 "INSERT INTO agent_chat_data (thread_id, tenant, owner_key, id, body) "
-                "VALUES (:tid, :tenant, :owner, 'active-table-scope', :body) "
+                "VALUES (:tid, :tenant, :owner, :reference, :body) "
                 "ON CONFLICT (thread_id, tenant, owner_key, id) DO UPDATE SET body = EXCLUDED.body "
                 "WHERE agent_chat_data.body = :previous"
-            ), {"tid": thread_id, "tenant": tenant, "owner": owner, "previous": previous, "body": body})
+            ), {"tid": thread_id, "tenant": tenant, "owner": owner, "reference": reference,
+                "previous": previous, "body": body})
             return result.rowcount == 1
 
     async def read_tail(self, thread_id: str, record: dict, *, memory_marker: str = "",

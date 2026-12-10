@@ -246,6 +246,18 @@ class RunControl:
 
         self._edit(run_id, thread_id, mark)
 
+    def record_feedback(self, run_id, thread_id, event):
+        def record(progress):
+            if progress.get("status") not in ("completed", "partial") or not progress.get("partial"):
+                return None
+            previous = progress.setdefault("feedback", [])
+            events = ["shown"] if event == "shown" else ["shown", event]
+            fresh = [action for action in events if action not in previous]
+            previous.extend(fresh)
+            return fresh
+
+        return self._edit(run_id, thread_id, record)
+
     def complete_review(self, run_id, thread_id):
         def complete(progress):
             if progress.get("status") != "review_resuming":

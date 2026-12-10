@@ -1451,3 +1451,64 @@ groups:
           description: "最近一批业务探测已超过 25 分钟未更新。"
           runbook: "检查定时任务进程、模型连接以及 textfile 输出目录，确认最近一次完成时间。"
 
+      - alert: AgentUserRegenerationHigh
+        expr: |
+          sum by (release) (increase(agent_user_feedback_total{event="regenerated"}[1h]))
+          / sum by (release) (increase(agent_user_feedback_total{event="shown"}[1h])) > 0.25
+          and on (release) sum by (release) (increase(agent_user_feedback_total{event="shown"}[1h])) >= 20
+        for: 15m
+        labels:
+          category: agent
+          severity: warning
+          kind: quality
+        annotations:
+          summary: "用户主动重新生成比例升高"
+          description: "按已展示结果计算，发布 {{ $labels.release }} 在有足够样本时超过 25%。"
+          runbook: "核对近期发布和用户任务构成，并抽查主动重新生成前后的结果。"
+
+      - alert: AgentExternalToolContractChanged
+        expr: sum by (release, server, tool) (increase(agent_mcp_contract_changed_total[15m])) >= 3
+        for: 5m
+        labels:
+          category: agent
+          severity: warning
+          kind: quality
+        annotations:
+          summary: "外部工具 {{ $labels.server }}/{{ $labels.tool }} 的定义发生变化"
+          description: "应用拦截了使用旧契约的调用。"
+          runbook: "比较工具目录变化，验证必填字段、单位和固定样例，再重新确认涉及写入的操作。"
+
+      - alert: AgentSyntheticQualityRegression
+        expr: |
+          avg_over_time((chatagent_probe_passed / chatagent_probe_attempted)[24h:15m] offset 30m)
+          - chatagent_probe_passed / chatagent_probe_attempted >= 0.2
+          and count_over_time(chatagent_probe_attempted[24h:15m] offset 30m) >= 8
+          and chatagent_probe_attempted >= 3
+          and (time() - chatagent_probe_end_timestamp_seconds < 25 * 60)
+        for: 25m
+        labels:
+          category: agent
+          severity: warning
+          kind: quality
+        annotations:
+          summary: "固定任务 {{ $labels.scenario }} 低于近期基线"
+          description: "相同任务和数据版本的成功率比近一天基线低至少 20 个百分点。"
+          runbook: "比较同一任务的成功率、工具记录和实际产物。维护时更换固定数据要产生新版本。"
+
+      - alert: AgentSyntheticStepInflation
+        expr: |
+          chatagent_probe_tool_calls_p95
+          > 1.7 * avg_over_time(chatagent_probe_tool_calls_p95[24h:15m] offset 30m)
+          and count_over_time(chatagent_probe_tool_calls_p95[24h:15m] offset 30m) >= 8
+          and chatagent_probe_passed >= 3
+          and (time() - chatagent_probe_end_timestamp_seconds < 25 * 60)
+        for: 25m
+        labels:
+          category: agent
+          severity: warning
+          kind: quality
+        annotations:
+          summary: "固定任务 {{ $labels.scenario }} 的工具步骤持续增加"
+          description: "正确完成的同类任务中，步骤尾部分位超过近期基线 70%。"
+          runbook: "查看重复动作、计划改写以及缓存命中率，确认步骤增加是否带来真实业务增益。"
+

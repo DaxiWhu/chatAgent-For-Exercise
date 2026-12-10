@@ -51,25 +51,34 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
+import time
+from email.utils import parsedate_to_datetime
 from typing import Any
 
+import httpx
 from agents.mcp import MCPServer, MCPServerStdio
+from jsonschema import ValidationError, validators
 from mcp.types import (
     AudioContent,
     CallToolResult,
     EmbeddedResource,
     ImageContent,
     ResourceLink,
+    ServerNotification,
     TextContent,
+    ToolListChangedNotification,
 )
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from .. import observability
 from ..envutil import env_float, env_int
 from ..rag import guard
-from . import sandbox
+from . import sandbox, toolselect
 from .context import active_turn
-from .steps import tool_error_handler
+from .steps import ToolContractError, check_plan_attempt, tool_error_handler
 
 __all__ = [
     "GuardedStdioServer",
@@ -581,6 +590,7 @@ def _approval_policy(spec: dict[str, Any], server_name: str) -> dict[str, bool] 
     names = set(approve_names())
     for extra in spec.get("approve") or []:
         names.add(str(extra))
+    names.update(str(tool) for tool in (spec.get("write_tools") or ()))
 
     policy: dict[str, bool] = {}
     for item in names:
@@ -614,7 +624,9 @@ class _ContentGuarded:
         stop = getattr(context, "stop_requested", None)
         if stop and stop():
             raise asyncio.CancelledError
-        journal = getattr(context, "record_write", None)
+        check_plan_attempt(context, tool_name)
+        readonly = tool_name in getattr(self, "readonly_tools", ())
+        journal = None if readonly else getattr(context, "record_write", None)
         if journal:
             identity = [self.name, tool_name, arguments]
             key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
@@ -628,13 +640,37 @@ class _ContentGuarded:
                 raise MCPToolError("无法确认上一次外部工具的结果，请先核对。")
             if stop and stop():
                 raise asyncio.CancelledError
-        result = await super().call_tool(tool_name, arguments, meta=meta)  # type: ignore[misc]
+        call = super().call_tool  # type: ignore[misc]
+        try:
+            result = await call(tool_name, arguments, meta=meta)
+        except Exception as error:
+            delay = _retry_delay(error) if readonly else None
+            remaining = getattr(context, "request_remaining", None)
+            if delay is None or delay >= (timeout_seconds() or 30) or (remaining and delay >= remaining()):
+                raise
+            await asyncio.sleep(delay)
+            if stop and stop():
+                raise asyncio.CancelledError
+            result = await call(tool_name, arguments, meta=meta)
+        contract = getattr(self, "result_contracts", {}).get(tool_name)
+        if contract and not _is_error(result):
+            try:
+                validators.validator_for(contract)(contract, registry=Registry()).validate(
+                    _structured_content(result)
+                )
+            except (ValidationError, Unresolvable) as exc:
+                observability.counter("agent_mcp_contract_changed_total", server=self.name, tool=tool_name)
+                raise MCPToolError("外部工具的结果与预期字段或单位不符。") from exc
         converted = convert_result(result, server=self.name, tool=tool_name)
         if _is_error(converted):
             observability.counter(
                 "agent_mcp_tool_error_total", server=self.name, tool=tool_name
             )
             raise MCPToolError(_error_text(converted))
+        allow_empty = getattr(self, "allow_empty_results", None)
+        if (allow_empty is not None and tool_name not in allow_empty and not converted.content
+                and _structured_content(converted) is None):
+            raise MCPToolError("外部工具没有返回可验证的结果。")
         fenced = _fence_untrusted(converted, server=self.name, tool=tool_name)
         if journal:
             receipt = {**entry, "result": fenced.model_dump(mode="json", by_alias=True)}
@@ -643,8 +679,77 @@ class _ContentGuarded:
         return fenced
 
 
+def _retry_delay(error):
+    cause = error.__cause__ or error
+    jitter = random.uniform(0.05, 0.15)
+    if isinstance(cause, (ConnectionError, httpx.ConnectError)):
+        return jitter
+    if not isinstance(cause, httpx.HTTPStatusError) or cause.response.status_code not in (429, 502, 503, 504):
+        return None
+    header = cause.response.headers.get("Retry-After", "")
+    if not header:
+        return jitter
+    try:
+        return max(jitter, float(header))
+    except ValueError:
+        try:
+            return max(jitter, parsedate_to_datetime(header).timestamp() - time.time())
+        except (ValueError, OverflowError):
+            return None
+
+
 class GuardedStdioServer(_ContentGuarded, MCPServerStdio):
     """stdio 传输 + 内容转换层。"""
+
+    _catalog_checked = 0.0
+    _catalog: dict | None = None
+    allow_empty_results: frozenset[str] = frozenset()
+
+    async def list_tools(self, run_context=None, agent=None):
+        now = time.monotonic()
+        if now - self._catalog_checked >= 60:
+            self.invalidate_tools_cache()
+        refresh = self._cache_dirty or self._catalog is None or not self.cache_tools_list
+        tools = await super().list_tools(run_context, agent)
+        if refresh:
+            self._catalog_checked = now
+        # The SDK caches the raw tools; a per-agent filter may intentionally hide some of them.
+        self._catalog = {tool.name: tool for tool in self._tools_list}
+        ctx = active_turn.get()
+        if ctx is not None:
+            if toolselect.mode() == "keyword" and ctx.goal:
+                tools = toolselect.select(ctx.goal, tools, keep=(), limit=toolselect.limit())
+            for tool in tools:
+                key = f"{self.name}/{tool.name}"
+                ctx.mcp_contracts.setdefault(key, self._contract_hash(tool))
+        return tools
+
+    @staticmethod
+    def _contract_hash(tool):
+        data = tool.model_dump(mode="json", by_alias=True, exclude_none=True)
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    async def call_tool(self, tool_name, arguments, meta=None):
+        ctx = active_turn.get()
+        if self._catalog is not None:
+            if self._cache_dirty or time.monotonic() - self._catalog_checked >= 60:
+                await self.list_tools()
+            key = f"{self.name}/{tool_name}"
+            known = ctx.mcp_contracts.get(key) if ctx is not None else None
+            tool = self._catalog.get(tool_name)
+            if tool is None or (known and self._contract_hash(tool) != known):
+                observability.counter("agent_mcp_contract_changed_total", server=self.name, tool=tool_name)
+                raise ToolContractError("外部工具定义已变化，请重新列出工具并确认参数后再执行。")
+            try:
+                validators.validator_for(tool.inputSchema)(
+                    tool.inputSchema, registry=Registry(),
+                ).validate(arguments or {})
+            except ValidationError as exc:
+                field = ".".join(str(part) for part in exc.absolute_path) or "参数对象"
+                raise ToolContractError(f"外部工具的{field}不符合已发布的参数契约。") from exc
+            except Unresolvable as exc:
+                raise ToolContractError("外部工具的参数契约包含未提供的定义。") from exc
+        return await super().call_tool(tool_name, arguments, meta=meta)
 
 
 def _fence_untrusted(result: CallToolResult, *, server: str, tool: str) -> CallToolResult:
@@ -716,7 +821,11 @@ def _build_one(spec: dict[str, Any]) -> MCPServer:
     except Exception:  # noqa: BLE001  加固失败不阻断，必须留痕
         logging.warning("MCP 沙箱加固失败（%s），按原参数启动", server_name, exc_info=True)
 
-    return GuardedStdioServer(
+    async def catalog_changed(message):
+        if isinstance(message, ServerNotification) and isinstance(message.root, ToolListChangedNotification):
+            server.invalidate_tools_cache()
+
+    server = GuardedStdioServer(
         params=params,  # type: ignore[arg-type]
         name=server_name,
         cache_tools_list=cache_tools(),
@@ -724,7 +833,16 @@ def _build_one(spec: dict[str, Any]) -> MCPServer:
         tool_filter=_tool_filter(spec),
         require_approval=_approval_policy(spec, server_name),
         failure_error_function=_mcp_error_handler,
+        message_handler=catalog_changed,
     )
+    server.allow_empty_results = frozenset(str(tool) for tool in (spec.get("allow_empty_results") or ()))
+    server.readonly_tools = frozenset(str(tool) for tool in (spec.get("readonly_tools") or ())) - frozenset(
+        _approval_policy(spec, server_name) or {}
+    )
+    server.result_contracts = dict(spec.get("result_contracts") or {})
+    for contract in server.result_contracts.values():
+        validators.validator_for(contract).check_schema(contract)
+    return server
 
 
 def build_servers() -> list[MCPServer]:

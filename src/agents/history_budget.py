@@ -428,10 +428,21 @@ def trim_to_budget(model_data: Any, budget: int, *, reserved_tokens: int = 0,
         # 第一条用户条目 = 这件事**一开始**要做什么（2026-10-22）。
         # 只在"还没被压过"时起作用：压过之后最初那句已经进摘要，由上面那条钉住。
         # 找不到用户条目时这一条自然不落（纯工具续跑，与上面同一口径）。
-        for index in range(len(items)):
-            if is_user_item(items[index]):
-                anchors.add(index)
+        from .taskswitch import explicit_switch
+
+        first = None
+        for index in range(end - 1, -1, -1):
+            item = items[index]
+            if not is_user_item(item):
+                continue
+            first = index
+            content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+            if isinstance(content, str) and explicit_switch(content):
                 break
+        if first is not None:
+            anchors.add(first)
         # ★ 长期记忆块（2026-11-04）：钉**最后一条**，不是全部。
         # 记忆块每轮写在"当时的历史末尾"，跑久了前面会积好几条历代快照；全钉住等于
         # 把每一个版本都留在输入里，而它们互相矛盾（"以前是 A，现在是 B"），模型无从

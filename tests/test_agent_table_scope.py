@@ -55,6 +55,8 @@ def test_scope_carries_the_source_but_applies_new_quarter(monkeypatch):
         grouped = TaskContext()
         assert await table_scope.apply(state, grouped, "按门店分组", switched=True)
         assert '"quarter": 2' in grouped.table_scope_note
+        assert grouped.required_table_group == "门店"
+        assert json.loads(state.body)["evidence"]["grouping"] == "按门店分组"
         await table_scope.apply(state, TaskContext(), "按本月重新算合计", switched=False)
         assert json.loads(state.body)["quarter"] is None
         await table_scope.apply(state, TaskContext(), "另外，帮我写封周报", switched=False)
@@ -63,10 +65,65 @@ def test_scope_carries_the_source_but_applies_new_quarter(monkeypatch):
     asyncio.run(check())
 
 
+def test_result_is_reformatted_only_while_source_version_matches(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(tmp_path))
+    source = tmp_path / "sales.csv"
+    source.write_text("quarter,n\n1,42\n", encoding="utf-8")
+    state = StoredScope()
+
+    async def check():
+        ctx = TaskContext()
+        await table_scope.apply(state, ctx, "统计 sales.csv 第一季度合计", switched=False)
+        ctx.scoped_totals.add("42")
+        ctx.table_source_versions["sales.csv"] = table_scope.source_version(source)
+        await table_scope.remember_result(state, ctx)
+        assert "| 合计 | 42 |" in await table_scope.reformat(state, ctx, "把上次结果改成表格")
+        source.write_text("quarter,n\n1,600\n", encoding="utf-8")
+        assert "重新核对" in await table_scope.reformat(state, ctx, "把上次结果改成表格")
+        monkeypatch.setattr(table_scope, "_SCOPE_MAX_AGE", -1)
+        stale = TaskContext()
+        assert await table_scope.apply(state, stale, "按门店分组", switched=False)
+        assert "超过一天" in stale.table_scope_question
+
+    asyncio.run(check())
+
+
 def test_explicit_switch_and_correction_are_distinguished():
     old = "统计第一季度上海门店销售额"
     assert taskswitch.looks_new("另外，帮我写一封周报", old)
     assert not taskswitch.looks_new("不是第一季度，按第二季度算", old)
+
+
+def test_group_requires_actual_grouping_evidence():
+    result = "store | total\nEast | 23\n（命中 1 行）"
+    assert not delivery_check.grouped_result("门店", "stats", {"column": "amount"}, result)
+    assert not delivery_check.grouped_result("门店", "sql", {"sql": "select store, total from data"}, result)
+    assert delivery_check.grouped_result("门店", "sql", {
+        "sql": "select store, sum(amount) from data group by store",
+    }, result)
+    assert delivery_check.grouped_result("门店", "group", {"by": "store"}, result)
+
+
+def test_draft_follow_up_verifies_confirmed_version(tmp_path):
+    from src.agents import draft_scope
+
+    class DraftSession(StoredScope):
+        async def save_task_scope(self, tenant, owner, reference, expected, body):
+            return await self.save_table_scope(tenant, owner, expected, body)
+
+    draft = tmp_path / "draft-v2.txt"
+    draft.write_text("已交付稿", encoding="utf-8")
+    session = DraftSession()
+    context = TaskContext(asset_dir=tmp_path, goal="保存为 draft-v2.txt", written_text_assets={draft})
+
+    async def check():
+        await draft_scope.remember(session, context)
+        await draft_scope.prepare(session, context, "继续润色上一版")
+        assert any("draft-v2.txt" in note for note in context.turn_context_notes)
+        draft.write_text("另一个人改过", encoding="utf-8")
+        assert "哪个版本" in await draft_scope.prepare(session, context, "继续润色上一版")
+
+    asyncio.run(check())
 
 
 def test_a_negated_quarter_without_a_replacement_is_not_carried(monkeypatch):

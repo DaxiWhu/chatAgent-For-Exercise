@@ -465,3 +465,19 @@ def test_zero_and_negative_mean_unlimited_in_both_places():
 
     cfg, budget = probe("100000")
     assert cfg == 100000 and budget == 100000, "正常值也不该被改写"
+def test_explicit_topic_switch_releases_the_original_user_anchor():
+    from agents.run_config import ModelInputData
+
+    from src.agents import history_budget
+
+    old = {"role": "user", "content": "旧任务原始数据。" * 1000}
+    current = {"role": "user", "content": "另外，帮我写一封周报"}
+    trimmed = history_budget.trim_to_budget(
+        ModelInputData(input=[old, current], instructions="帮用户完成任务"), 100, strict=True,
+    )
+    assert trimmed.input == [current]
+    follow_up = {"role": "user", "content": "继续润色周报的标题"}
+    trimmed = history_budget.trim_to_budget(
+        ModelInputData(input=[old, current, follow_up], instructions="帮用户完成任务"), 100, strict=True,
+    )
+    assert trimmed.input == [current, follow_up]
