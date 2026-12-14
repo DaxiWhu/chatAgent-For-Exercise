@@ -11,7 +11,7 @@
 #   docker run --rm -e ALERT_SINK_WECOM_WEBHOOK='https://...' \
 #     chatagent-alert-sink:0.2.0 python alert_sink.py --selftest
 
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
