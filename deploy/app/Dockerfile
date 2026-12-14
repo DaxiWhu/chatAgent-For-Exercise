@@ -10,7 +10,7 @@
 # 运行：
 #   docker run --rm -p 8000:8000 --env-file .env chatagent:0.2.0
 
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
